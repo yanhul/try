@@ -50,7 +50,6 @@ for r in res:
 xm=[[q.get('qid',''),meta(r)[1],meta(r)[2],q['comp'],q['stt'],q['group'],fl] for r in res for q in r['questions'] for fl in q['flags']]
 sheet('Cần xác minh',['ID câu','Unit','Lesson','Hợp phần','STT','Phân loại tạm','Lý do'],xm,{1:30,7:90})
 sheet('Kiểm tra',['Unit','Lesson','Hợp phần','Số câu tiêu đề','Số câu đếm','Ghi chú'],chk,{6:90})
-import sys; wb.save(sys.argv[1] if len(sys.argv)>1 else 'KiemDem_GS4.xlsx')
 # bat bien
 c=agg[('all',)]
 assert c['sua']==sum(c[g] for g in SUA)
@@ -59,5 +58,6 @@ assert c['tong']==c['sua']+nk, 'tong != sua + khong sua'
 assert sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong']
 assert len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res)
 print(dict(zip(HEAD,vals(c))))
+import sys; wb.save(sys.argv[1] if len(sys.argv)>1 else 'KiemDem_GS4.xlsx')   # chi luu sau khi qua het bat bien
 for k in sorted(k for k in agg if k[0]=='hk'): print(k, vals(agg[k]))
 print(len(chk))

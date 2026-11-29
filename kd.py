@@ -61,7 +61,7 @@ def classify_run(ri):
 
 # ---------- table / heading parsing ----------
 COMP_RULES = [
-    (r'\btest\b', 'Test'), (r"let'?s watch", "Let's watch"), (r'\bquiz\b', 'Quiz'),
+    (r'\btest\b', 'Test'), (r"let'?s watch", "Let's watch"), (r'quiz show', 'Game'), (r'\bquiz\b', 'Quiz'),
     (r"let'?s (read|listen)", "Let's read/listen"), (r"let'?s talk", "Let's talk"),
     (r'self[- ]?check', 'Self-check'), (r'\bgame\b', 'Game'),
     (r'^\W*[ivx\d]*\W*vocabulary', 'Vocabulary'), (r'^\W*[ivx\d]*\W*(sentence )?structure', 'Sentence structures'),
@@ -69,7 +69,8 @@ COMP_RULES = [
 ]
 HEAD_KEYS = [('stt', r'^(\d+\s*)?(câu|stt)$|^(\d+\s*)?(câu|stt)\b(?! hỏi)'), ('act', r'hoạt động|lệnh|activity|instruction'),
              ('audio', r'audio|âm thanh'), ('passage', r'bài đọc|đoạn văn|passage'),
-             ('disp', r'hiển thị|câu hỏi|question|display'), ('dist', r'nhiễu|distractor')]
+             ('disp', r'hiển thị|câu hỏi|question|display'), ('dist', r'nhiễu|distractor'),
+             ('img', r'^(tranh|hình|ảnh)'), ('word', r'^(từ|chữ|đáp án|câu|lời)')]
 
 def para_text(p):
     return ''.join(x.text or '' for x in p.iter(q('t')))
@@ -119,6 +120,7 @@ def tags(s, table):
 
 def is_media(ri, col):
     if col == 'audio': return 'audio'
+    if col == 'img': return 'img'
     if ri['img'] or (ri['hl'] or '').lower() in ('green', 'brightgreen', '00ff00'): return 'img'
     return None
 
@@ -176,7 +178,7 @@ def analyze_question(rows, comp, colmap):
         B -= chars(lambda c, ri, st: c == 'audio' and st == 'old')
     ratio = A / B if B else 0
     if not B: flags.append('Không xác định được nội dung để tính tỷ lệ (B=0)')
-    res['ty_le_viet_moi'] = round(ratio * 100, 1)
+    res['ty_le_viet_moi'] = round(ratio * 100, 1) if B else None
     if gone: res['ty_le_bi_xoa'] = round(gone / (gone + chars(lambda c, ri, st: body(c) and st == 'old')) * 100, 1)
     if stt_struck and stt_live: notes.append(f'STT {stt_struck} → {" ".join(stt_live)}')
     if ratio >= 0.8:
@@ -228,7 +230,7 @@ def has_header(tbl):
             ht = norm(''.join(x.text or '' for p in tc.findall(q('p')) for x in p.iter(q('t'))))
             for k, rx in HEAD_KEYS:
                 if re.search(rx, ht): ks.add(k); break
-        if 'stt' in ks and ('disp' in ks or 'act' in ks): return True
+        if 'stt' in ks and ks & {'disp', 'act', 'img', 'word'}: return True
         if ('disp' in ks or 'audio' in ks) and tr.findall(q('tc')) and not ''.join(x.text or '' for x in tr.findall(q('tc'))[0].iter(q('t'))).strip(): return True
     return False
 
@@ -277,7 +279,7 @@ def analyze(path):
                 colmap, expect, qrows, qs = None, None, [], []
                 first = row_cells(trs[0]) if trs else []
                 ft = norm(''.join(x.text or '' for x in first[0][1].iter(q('t')))) if first else ''
-                if tables and tables[-1].get('colmap') and re.fullmatch(r'\d+', ft) and tables[-1]['comp'].startswith(comp or '?'):
+                if tables and tables[-1].get('colmap') and re.fullmatch(r'\d+(\s+\d+)?(\s*\(.*\))?', ft) and tables[-1]['comp'].startswith(comp or '?'):
                     colmap = tables[-1]['colmap']; cont = tables[-1]
                 else: cont = None
                 for tr in trs:
@@ -295,7 +297,7 @@ def analyze(path):
                             if empt and empt[0] == cells[0][0]:
                                 m[empt[0]] = 'stt'
                                 if len(empt) > 1 and empt[1] == cells[1][0]: m[empt[1]] = 'act'
-                        if 'stt' in m.values() and ('disp' in m.values() or 'act' in m.values()):
+                        if 'stt' in m.values() and set(m.values()) & {'disp', 'act', 'img', 'word'}:
                             colmap = m
                         continue
                     # live check: row inserted after deadline?
