@@ -1,0 +1,46 @@
+name: MCPFS security audit
+
+on:
+  push:
+    branches: ["audit/mcpfs-security"]
+    paths:
+      - "audits/mcpfs-security/**"
+      - ".github/workflows/mcpfs-security-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-build-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout audit harness
+        uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Clone pinned upstream MCPFS source
+        run: |
+          git clone https://github.com/openai/mcpfs.git /tmp/mcpfs
+          git -C /tmp/mcpfs checkout 48b359f59fb58b7d679594d42dadaa205fd2e62c
+          test "$(git -C /tmp/mcpfs rev-parse HEAD)" = "48b359f59fb58b7d679594d42dadaa205fd2e62c"
+      - name: Rust format check
+        working-directory: /tmp/mcpfs
+        run: cargo fmt --all -- --check
+      - name: Upstream unit and integration tests
+        working-directory: /tmp/mcpfs
+        run: cargo test --workspace --all-targets --locked
+      - name: Clippy
+        working-directory: /tmp/mcpfs
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Dependency advisory audit
+        working-directory: /tmp/mcpfs
+        run: cargo audit --deny warnings
+      - name: Static security regression probes
+        env:
+          MCPFS_SOURCE: /tmp/mcpfs
+        run: python3 -m unittest discover -s audits/mcpfs-security -p 'test_*.py' -v
