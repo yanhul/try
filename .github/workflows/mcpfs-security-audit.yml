@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  MCPFS_SHA: 48b359f59fb58b7d679594d42dadaa205fd2e62c
+
 jobs:
   upstream-build-and-tests:
     runs-on: ubuntu-latest
@@ -24,8 +27,8 @@ jobs:
       - name: Clone pinned upstream MCPFS source
         run: |
           git clone https://github.com/openai/mcpfs.git /tmp/mcpfs
-          git -C /tmp/mcpfs checkout 48b359f59fb58b7d679594d42dadaa205fd2e62c
-          test "$(git -C /tmp/mcpfs rev-parse HEAD)" = "48b359f59fb58b7d679594d42dadaa205fd2e62c"
+          git -C /tmp/mcpfs checkout "$MCPFS_SHA"
+          test "$(git -C /tmp/mcpfs rev-parse HEAD)" = "$MCPFS_SHA"
       - name: Rust format check
         working-directory: /tmp/mcpfs
         run: cargo fmt --all -- --check
@@ -35,12 +38,88 @@ jobs:
       - name: Clippy
         working-directory: /tmp/mcpfs
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-      - name: Dependency advisory audit
-        working-directory: /tmp/mcpfs
-        run: cargo audit --deny warnings
-      - name: Static security regression probes
+
+  static-security-probes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout audit harness
+        uses: actions/checkout@v4
+      - name: Clone pinned upstream MCPFS source
+        run: |
+          git clone https://github.com/openai/mcpfs.git /tmp/mcpfs
+          git -C /tmp/mcpfs checkout "$MCPFS_SHA"
+          test "$(git -C /tmp/mcpfs rev-parse HEAD)" = "$MCPFS_SHA"
+      - name: Run static security regression probes
         env:
           MCPFS_SOURCE: /tmp/mcpfs
         run: python3 -m unittest discover -s audits/mcpfs-security -p 'test_*.py' -v
+
+  dependency-advisory-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout audit harness
+        uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Clone pinned upstream MCPFS source
+        run: |
+          git clone https://github.com/openai/mcpfs.git /tmp/mcpfs
+          git -C /tmp/mcpfs checkout "$MCPFS_SHA"
+          test "$(git -C /tmp/mcpfs rev-parse HEAD)" = "$MCPFS_SHA"
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run advisory audit (failure is preserved)
+        id: audit
+        working-directory: /tmp/mcpfs
+        shell: bash
+        run: |
+          set +e
+          cargo audit --deny warnings 2>&1 | tee "$GITHUB_WORKSPACE/cargo-audit.txt"
+          rc=${PIPESTATUS[0]}
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Classify affected packages in resolved dependency graph
+        working-directory: /tmp/mcpfs
+        shell: bash
+        run: |
+          {
+            echo "## Dependency advisory triage"
+            echo
+            echo "Pinned upstream: `$MCPFS_SHA`"
+            echo
+            echo "The inverse dependency trees below establish whether a package is direct or transitive in the resolved Cargo graph. They do **not** prove runtime call-site reachability or exploitability."
+            echo
+            for package in rmcp@3.6.0 serde_json@1.0.154 url@2.5.8 chrono@0.4.45 pin-project-lite@0.2.17 serde@1.0.229 serde_core@1.0.229 serde_derive@1.0.229; do
+              echo "### `$package`"
+              echo
+              if cargo tree --locked -i "$package" > /tmp/tree.txt 2>&1; then
+                if grep -qE '^\S' /tmp/tree.txt && ! grep -q 'warning: nothing to print' /tmp/tree.txt; then
+                  if grep -qE '^mcpfs v|^vfs v|^skills v' /tmp/tree.txt; then
+                    echo "- Classification: present in resolved graph; inspect tree roots to distinguish direct/transitive."
+                  else
+                    echo "- Classification: present in inverse tree; transitive path shown below."
+                  fi
+                  echo ' ```text'
+                  cat /tmp/tree.txt
+                  echo ' ```'
+                else
+                  echo "- Classification: not established by inverse tree output."
+                  cat /tmp/tree.txt
+                fi
+              else
+                echo "- Classification: not resolved under this exact package/version selector."
+                cat /tmp/tree.txt
+              fi
+              echo
+            done
+            echo "### Reachability limits"
+            echo
+            echo "- Resolved dependency presence is confirmed by Cargo's lockfile/graph."
+            echo "- Direct/transitive status is determined from the inverse tree's path to workspace crates; do not infer it from package names alone."
+            echo "- Runtime feature activation, call-site reachability, attacker-controlled input, and exploitability require separate source-level/runtime verification."
+            echo "- Advisory audit exit code: ${{ steps.audit.outputs.exit_code }} (non-zero remains a security gate failure)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_WORKSPACE/cargo-audit.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail the dependency gate when advisories are denied
+        if: steps.audit.outputs.exit_code != '0'
+        run: exit 1
