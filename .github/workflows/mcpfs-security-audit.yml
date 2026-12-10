@@ -82,43 +82,64 @@ jobs:
         working-directory: /tmp/mcpfs
         shell: bash
         run: |
-          {
-            echo "## Dependency advisory triage"
-            echo
-            echo "Pinned upstream: `$MCPFS_SHA`"
-            echo
-            echo "The inverse dependency trees below establish whether a package is direct or transitive in the resolved Cargo graph. They do **not** prove runtime call-site reachability or exploitability."
-            echo
-            for package in rmcp@3.6.0 serde_json@1.0.154 url@2.5.8 chrono@0.4.45 pin-project-lite@0.2.17 serde@1.0.229 serde_core@1.0.229 serde_derive@1.0.229; do
-              echo "### `$package`"
-              echo
-              if cargo tree --locked -i "$package" > /tmp/tree.txt 2>&1; then
-                if grep -qE '^\S' /tmp/tree.txt && ! grep -q 'warning: nothing to print' /tmp/tree.txt; then
-                  if grep -qE '^mcpfs v|^vfs v|^skills v' /tmp/tree.txt; then
-                    echo "- Classification: present in resolved graph; inspect tree roots to distinguish direct/transitive."
-                  else
-                    echo "- Classification: present in inverse tree; transitive path shown below."
-                  fi
-                  echo ' ```text'
-                  cat /tmp/tree.txt
-                  echo ' ```'
-                else
-                  echo "- Classification: not established by inverse tree output."
-                  cat /tmp/tree.txt
-                fi
-              else
-                echo "- Classification: not resolved under this exact package/version selector."
-                cat /tmp/tree.txt
-              fi
-              echo
-            done
-            echo "### Reachability limits"
-            echo
-            echo "- Resolved dependency presence is confirmed by Cargo's lockfile/graph."
-            echo "- Direct/transitive status is determined from the inverse tree's path to workspace crates; do not infer it from package names alone."
-            echo "- Runtime feature activation, call-site reachability, attacker-controlled input, and exploitability require separate source-level/runtime verification."
-            echo "- Advisory audit exit code: ${{ steps.audit.outputs.exit_code }} (non-zero remains a security gate failure)."
-          } >> "$GITHUB_STEP_SUMMARY"
+          cargo metadata --locked --format-version 1 > /tmp/metadata.json
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from collections import deque
+          data = json.load(open("/tmp/metadata.json", encoding="utf-8"))
+          packages = {p["id"]: p for p in data["packages"]}
+          nodes = {n["id"]: n for n in data["resolve"]["nodes"]}
+          roots = set(data["workspace_members"])
+          advisories = {
+              ("rmcp", "3.6.0"): ["RUSTSEC-2026-0457", "RUSTSEC-2026-0462"],
+              ("serde_json", "1.0.154"): ["RUSTSEC-2026-0659", "RUSTSEC-2026-0649", "RUSTSEC-2026-0650"],
+              ("url", "2.5.8"): ["RUSTSEC-2026-0592"],
+              ("chrono", "0.4.45"): ["RUSTSEC-2026-0543"],
+              ("pin-project-lite", "0.2.17"): [],
+              ("serde", "1.0.229"): [],
+              ("serde_core", "1.0.229"): [],
+              ("serde_derive", "1.0.229"): [],
+          }
+          print("## Dependency advisory triage\n")
+          print("Direct/transitive is calculated from Cargo's resolved workspace graph. Presence does not prove runtime call-site reachability or exploitability.\n")
+          for (name, version), ids in advisories.items():
+              matches = [pid for pid,p in packages.items() if p["name"] == name and p["version"] == version]
+              print(f"### `{name}@{version}` — {', '.join(ids) if ids else 'yanked-version warning'}")
+              if not matches:
+                  print("- Exact package/version not present in resolved metadata.\n")
+                  continue
+              for target in matches:
+                  direct_from = []
+                  reachable_from = []
+                  for root in roots:
+                      seen = {root}
+                      q = deque([(root, [root])])
+                      found = None
+                      while q:
+                          current, path = q.popleft()
+                          if current == target:
+                              found = path
+                              break
+                          for dep in nodes.get(current, {}).get("deps", []):
+                              nxt = dep["pkg"]
+                              if nxt not in seen:
+                                  seen.add(nxt)
+                                  q.append((nxt, path + [nxt]))
+                      if found:
+                          reachable_from.append((root, found))
+                          if len(found) == 2:
+                              direct_from.append(root)
+                  status = "direct" if direct_from else ("transitive" if reachable_from else "not reachable from workspace members")
+                  print(f"- Classification: **{status}** in resolved graph.")
+                  for root, path in reachable_from:
+                      labels = [packages[x]["name"] + "@" + packages[x]["version"] for x in path]
+                      print("  - Path: " + " → ".join(labels))
+              print()
+          print("### Reachability limits\n")
+          print("- Cargo metadata confirms dependency-graph reachability after lockfile resolution; optional/target-specific feature context must still be checked against the build target and feature set.")
+          print("- This is not proof that vulnerable code is called, attacker-controlled input reaches it, or the advisory is exploitable in MCPFS.")
+          print("- Review advisory conditions and upstream fix versions before deciding remediation. No advisory is suppressed by this report.\n")
+          PY
           cat "$GITHUB_WORKSPACE/cargo-audit.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Fail the dependency gate when advisories are denied
         if: steps.audit.outputs.exit_code != '0'
