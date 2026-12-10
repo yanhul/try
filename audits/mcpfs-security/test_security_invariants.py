@@ -1,7 +1,6 @@
 """Static security regression probes for the pinned upstream MCPFS source.
 
-These tests deliberately fail when required controls are absent. They do not
-claim runtime exploitability; they identify missing enforcement points.
+These are source-level regression guards, not exploit demonstrations.
 """
 from pathlib import Path
 import os
@@ -15,29 +14,30 @@ VFS = (ROOT / "vfs/src/lib.rs").read_text(encoding="utf-8")
 
 class SecurityInvariantTests(unittest.TestCase):
     def test_stdio_child_uses_minimal_environment(self):
-        """Child must start from a clean env and receive explicit allowlisted vars."""
-        start = SESSION.index('let mut cmd = tokio::process::Command::new(exe)')
-        end = SESSION.index('let transport = StdioTransport::spawn(cmd)?;', start)
-        block = SESSION[start:end]
+        """A stdio backend should start from a clean env and receive explicit vars."""
+        start = MCP.index("pub(crate) async fn connect(")
+        end = MCP.index("let transport = StdioTransport::spawn(cmd)?;", start)
+        block = MCP[start:end]
         self.assertIn(".env_clear()", block,
-                      "stdio child inherits parent environment: env_clear missing")
+                      "stdio child inherits unspecified parent environment variables")
 
     def test_tool_invocation_enforces_authority_allowlist(self):
-        """Authorization must be checked at invocation, not just hidden in listing."""
+        """Authorization must be checked at invocation, not only in directory listing."""
         start = VFS.index("pub async fn invoke(")
         end = VFS.index("\n    }", start)
         block = VFS[start:end]
         controls = ("allowlist", "capability", "authorize", "is_allowed")
         self.assertTrue(any(word in block.lower() for word in controls),
-                        "invoke() validates inode/handle but has no visible authority check")
+                        "invoke() has no visible per-tool authority check")
 
-    def test_explicit_and_legacy_bearer_paths_share_validation(self):
-        """Legacy token path must not bypass non-empty/character validation."""
+    def test_legacy_bearer_token_path_validates_token(self):
+        """Legacy bearer token must receive the same validation as explicit tokens."""
         start = SESSION.index("fn bearer_token(&self)")
         end = SESSION.index("\n    }", start)
         block = SESSION[start:end]
-        self.assertIn("is_ascii_graphic", block,
-                      "legacy MCPFS_BEARER_TOKEN path does not share explicit token validation")
+        legacy = block[block.index("else if self.name.is_none()"):]
+        self.assertIn("is_ascii_graphic", legacy,
+                      "legacy MCPFS_BEARER_TOKEN bypasses token character validation")
 
     def test_tool_catalog_has_change_notification_handling(self):
         """Tool catalog changes need an explicit invalidation/refresh path."""
