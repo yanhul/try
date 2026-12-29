@@ -1,6 +1,6 @@
 """Kiem dem khoi luong chinh sua GlobalSpeak 4 theo Quy dinh v05.
 Usage: python3 -I kd.py <docx>... -> in JSON ket qua tung cau (stdout)"""
-import sys, re, json, zipfile, unicodedata
+import sys, os, re, json, zipfile, unicodedata
 from datetime import datetime, timezone
 from lxml import etree
 
@@ -12,7 +12,20 @@ DEFAULT_PSTYLE = [None]
 EXPERT = {'9900ff', 'ff00ff'}
 BTV = {'0000ff'}
 EDIT = EXPERT | BTV
-DEADLINE = '2026-09-15T23:59:59Z'  # UTC; mui gio cua han (UTC hay gio VN) la quyet dinh cua chu so huu
+# DECIDED-BY-AGENT (chu so huu co the doi): han 15/9 tinh theo gio Viet Nam (UTC+7), het ngay 15/9.
+# Truoc day '2026-09-15T23:59:59Z' (UTC) = 06:59 sang 16/9 gio VN -> sua luc 00:00-06:59 ngay 16/9 bi tinh trong han.
+DEADLINE = '2026-09-15T23:59:59+07:00'
+# Gioi han dung luong XML giai nen (chong zip bomb). KHONG co mac dinh: chi ap khi dat bien moi truong
+# KD_MAX_XML_BYTES (gia tri de xuat trong REPORT.md, PROPOSED). Khong dat = khong gioi han nhu cu.
+MAX_XML_BYTES = int(os.environ['KD_MAX_XML_BYTES']) if os.environ.get('KD_MAX_XML_BYTES') else None
+
+def read_part(z, name):
+    if MAX_XML_BYTES is None: return z.read(name)
+    if z.getinfo(name).file_size > MAX_XML_BYTES:
+        raise ValueError(f'{name}: {z.getinfo(name).file_size} byte > KD_MAX_XML_BYTES={MAX_XML_BYTES}')
+    with z.open(name) as f: data = f.read(MAX_XML_BYTES + 1)   # khong tin file_size khai bao trong zip
+    if len(data) > MAX_XML_BYTES: raise ValueError(f'{name}: vuot KD_MAX_XML_BYTES={MAX_XML_BYTES}')
+    return data
 
 # DOCX lay tu Drive la du lieu khong tin cay: khong nap DTD/entity, khong mang (chong XXE / billion laughs)
 PARSER = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
@@ -356,9 +369,9 @@ def unwrap(root):
 
 def analyze(path):
     with zipfile.ZipFile(path) as z:
-        doc = z.read('word/document.xml')
-        com = z.read('word/comments.xml') if 'word/comments.xml' in z.namelist() else None
-        sty = z.read('word/styles.xml') if 'word/styles.xml' in z.namelist() else None
+        doc = read_part(z, 'word/document.xml')
+        com = read_part(z, 'word/comments.xml') if 'word/comments.xml' in z.namelist() else None
+        sty = read_part(z, 'word/styles.xml') if 'word/styles.xml' in z.namelist() else None
     load_styles(sty)
     root = unwrap(parse_xml(doc, 'word/document.xml'))
     tnotes = []   # ghi chu cap bang: dong/bang bi bo qua (khong duoc im lang)
@@ -388,6 +401,7 @@ def analyze(path):
                     continue
                 trs = [tr for tr in el.iter(q('tr')) if tr.getparent() is el or tr.getparent().getparent() is el]
                 colmap, expect, qrows, qs, pre = None, None, [], [], []
+                vm = {}   # gridcol -> o goc (vMerge restart) gan nhat cua cot
                 first = row_cells(trs[0]) if trs else []
                 ft = norm(''.join(x.text or '' for x in first[0][1].iter(q('t')))) if first else ''
                 if tables and tables[-1].get('colmap') and STT_START.match(ft) and tables[-1]['comp'].startswith(comp or '?'):
@@ -416,7 +430,14 @@ def analyze(path):
                         continue
                     stt_cell = [tc for g, tc, v in cells if colmap.get(g) == 'stt' and not v]
                     stt_txt = ''.join(x.text or '' for tc in stt_cell for x in tc.iter(q('t'), q('delText'))).strip()
-                    if STT_START.match(norm(stt_txt)):      # cau moi = o STT bat dau bang so (ke ca co ghi chu dai)
+                    starts = STT_START.match(norm(stt_txt))
+                    if starts:
+                        # DECIDED-BY-AGENT: o (vd. lenh) gop doc qua nhieu cau thuoc VE MOI cau no phu,
+                        # nen sua o do tinh cho tung cau (truoc day chi cau dau tien).
+                        cells = [(g, vm[g], False) if v and g in vm and colmap.get(g) != 'stt' else (g, tc, v) for g, tc, v in cells]
+                    for g, tc, v in cells:
+                        if not v: vm[g] = tc
+                    if starts:      # cau moi = o STT bat dau bang so (ke ca co ghi chu dai)
                         if qrows: qs.append(qrows)
                         qrows = [cells]
                     elif qrows:

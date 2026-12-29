@@ -268,3 +268,27 @@ def test_result_is_invariant_under_run_fragmentation(tmp_path, ti, seed):
     a = docx(tmp_path, heading("Test") + table([whole]), name="whole.docx")["questions"]
     b = docx(tmp_path, heading("Test") + table([split]), name="split.docx")["questions"]
     assert a == b
+
+
+# OD-8 DECIDED-BY-AGENT: an instruction cell merged vertically over several questions belongs to each of them
+def test_merged_instruction_edit_counts_for_every_covered_question(tmp_path):
+    def vm(kind, *runs):
+        attr = "" if kind == "c" else ' w:val="restart"'
+        return f"<w:tc><w:tcPr><w:vMerge{attr}/></w:tcPr><w:p>" + "".join(runs) + "</w:p></w:tc>"
+    head = "<w:tr>" + tc(r("STT")) + tc(r("Hoạt động")) + tc(r("Câu hỏi")) + "</w:tr>"
+    row1 = "<w:tr>" + tc(r("1")) + vm("r", r("Ma", strike=True), r("tch.", strike=True), r("Choose.", color="9900ff")) + tc(r("cat")) + "</w:tr>"
+    row2 = "<w:tr>" + tc(r("2")) + vm("c") + tc(r("dog")) + "</w:tr>"
+    res = docx(tmp_path, heading("Test") + "<w:tbl>" + head + row1 + row2 + "</w:tbl>")
+    assert [(q["stt"], q["group"]) for q in res["questions"]] == [("1", "THAY DẠNG"), ("2", "THAY DẠNG")]
+    assert res["questions"][1]["act"] == "Choose."
+
+
+# OD-3: decompression cap is opt-in (no silent default) and enforced on the real stream
+def test_xml_size_cap_is_opt_in(tmp_path, monkeypatch):
+    path = tmp_path / "big.docx"
+    body = heading("Test") + table([[r("1"), r("Read."), r("x" * 5000)]])
+    docx(tmp_path, body, name="big.docx")
+    assert kd.MAX_XML_BYTES is None
+    monkeypatch.setattr(kd, "MAX_XML_BYTES", 1000)
+    with pytest.raises(ValueError, match="KD_MAX_XML_BYTES"):
+        kd.analyze(str(path))

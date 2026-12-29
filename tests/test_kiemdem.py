@@ -60,16 +60,22 @@ def ri(ins=None, dl=None, strike=False, color=None):
 
 # ---------- Track Changes dates are compared as instants, not strings ----------
 
+def test_deadline_is_end_of_15_september_vietnam_time():
+    # DECIDED-BY-AGENT (owner may override): Quy dinh v05 deadline read as Asia/Ho_Chi_Minh
+    assert kd.DEADLINE_TS.isoformat() == "2026-09-15T16:59:59+00:00"
+
+
 @pytest.mark.parametrize("date", [
-    "2026-09-16T01:00:00+07:00",      # = 2026-09-15T18:00Z, inside the deadline
-    "2026-09-15T23:59:58.900Z",       # fractional seconds, still inside
+    "2026-09-15T23:00:00+07:00",
+    "2026-09-15T16:00:00Z",           # = 23:00 VN, inside
+    "2026-09-15T23:59:58.900+07:00",  # fractional seconds, still inside
     "2026-09-15T10:00:00z",
 ])
 def test_insert_dates_inside_deadline_are_counted(date):
     assert kd.classify_run(ri(ins=date))[0] == "new"
 
 
-@pytest.mark.parametrize("date", ["2026-09-15T23:59:59.900Z", "2026-09-16T00:00:00.100Z", "2026-09-16T07:00:01+07:00"])
+@pytest.mark.parametrize("date", ["2026-09-15T23:59:59.900+07:00", "2026-09-15T17:00:00Z", "2026-09-16T01:00:00+07:00"])
 def test_insert_dates_after_deadline_are_excluded(date):
     assert kd.classify_run(ri(ins=date)) == (None, "ins_late")
 
