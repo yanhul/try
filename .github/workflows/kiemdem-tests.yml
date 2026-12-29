@@ -1,0 +1,30 @@
+name: Kiem dem tests
+
+on:
+  push:
+    paths:
+      - "kd.py"
+      - "dl.py"
+      - "xl.py"
+      - "run.py"
+      - "gd.py"
+      - "tests/test_kiemdem.py"
+      - ".github/workflows/kiemdem-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pytest lxml openpyxl
+      - name: Run kiem dem regression tests (no Drive access)
+        run: python -m pytest -o addopts='' -q tests/test_kiemdem.py

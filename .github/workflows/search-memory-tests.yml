@@ -3,6 +3,9 @@ name: Search Memory Tests
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   search-memory:
     runs-on: ubuntu-latest

@@ -3,6 +3,9 @@ name: Gate 3 Validation Authority
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   gate3:
     runs-on: ubuntu-latest

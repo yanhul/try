@@ -6,7 +6,7 @@ classified, and assigned an explicit translation status. No source is silently d
 because its mechanism is unknown; unknowns remain UNKNOWN rather than becoming alpha.
 """
 from __future__ import annotations
-import hashlib, json, re
+import hashlib, json, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,7 +57,7 @@ def source_id(item: dict) -> str:
     basis = str(item.get("url") or item.get("title") or item.get("raw") or item.get("query") or "")
     return "SRC-" + hashlib.sha256(basis.encode()).hexdigest()[:16]
 
-def main() -> None:
+def main(out: Path = OUT) -> None:
     archive = json.loads(ARCHIVE.read_text(encoding="utf-8")) if ARCHIVE.exists() else {"sources": []}
     items = [x for x in archive.get("sources", []) if isinstance(x, dict) and not x.get("error")]
     if CHINA.exists():
@@ -101,8 +101,8 @@ def main() -> None:
         "system_records": sum(1 for x in systems if x["is_system"]),
         "records": systems,
     }
-    OUT.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"SYSTEM_INGESTION_DONE records={len(systems)} systems={payload['system_records']}")
 
 if __name__ == "__main__":
-    main()
+    main(Path(sys.argv[1]) if len(sys.argv) > 1 else OUT)  # optional output path (tests must not rewrite the tracked registry)

@@ -3,6 +3,9 @@ name: AIOS Workload Conformance
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   workload:
     runs-on: ubuntu-latest

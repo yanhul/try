@@ -3,6 +3,9 @@ name: Research Family Registry Conformance
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   family-registry:
     runs-on: ubuntu-latest
