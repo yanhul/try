@@ -1,6 +1,13 @@
 """Kiem dem -> Excel. Chi doc MOT run bat bien da hoan tat va XAC MINH DOC LAP.
 
-Usage: python xl.py RUN_DIR [OUT.xlsx]   (mac dinh RUN_DIR/KiemDem_GS4.xlsx)
+Usage: python xl.py RUN_DIR [OUT.xlsx] [--expect-marker-sha256 SHA --expect-manifest-digest SHA]
+       (mac dinh RUN_DIR/KiemDem_GS4.xlsx)
+Hai muc tach biet, ghi ro trong sheet Run:
+ (a) local integrity: run hoan tat, bytes ghim trong inputs/ + phan tich lai cho dung result; ban sao GENERATION.json
+     trong run dung sha/schema/gen_id/digest/64 muc cua manifest. Day CHI la nhat quan cuc bo (self-hash cung run).
+ (b) source lineage: chi khi operator/controller DOC LAP cap pin (marker sha256 + manifest digest) ghi lai ngoai run
+     luc dl.py tao generation. Khong co pin -> "STAGING – nguon goc chua xac thuc"; legacy khong bao gio duoc nang cap.
+     Pin khop chi co gia tri ngang voi noi luu pin (ngoai quyen ghi cua UID chay pipeline). Khong co pin tin cay -> HOLD.
 Tu choi (khong tao/khong ghi de workbook) neu: thieu COMPLETE.json hoac co FAILED.json; schema result/marker
 khong dung chinh xac; run_id sai; digest manifest/result/env khong khop marker; code_sha, git revision,
 config/phien ban cong cu cua run khac gia tri TINH LAI hien tai; n_files/64 slot/id/hash sai; inputs/<sha>.docx
@@ -20,12 +27,23 @@ SUA=['SỬA Text','SỬA Hình ảnh/Audio','SỬA Text + Hình ảnh/Audio','M�
 VALID=set(SUA)|{'KHÔNG SỬA','BỎ','TRÙNG CB'}
 def stop(msg):
     print('DỪNG – '+msg,file=sys.stderr); sys.exit(2)
+import argparse,hashlib
+_ap=argparse.ArgumentParser(prog='xl.py')
+_ap.add_argument('run_dir'); _ap.add_argument('out',nargs='?')
+_ap.add_argument('--expect-marker-sha256'); _ap.add_argument('--expect-manifest-digest')
 if len(sys.argv)<2: stop('cần RUN_DIR (python xl.py runs/<run_id> [out.xlsx])')
-RUN=os.path.abspath(sys.argv[1]); OUT=sys.argv[2] if len(sys.argv)>2 else os.path.join(RUN,'KiemDem_GS4.xlsx')
+A=_ap.parse_args()
+RUN=os.path.abspath(A.run_dir); OUT=A.out or os.path.join(RUN,'KiemDem_GS4.xlsx')
 if os.path.exists(os.path.join(RUN,'FAILED.json')): stop(f'run {os.path.basename(RUN)} đã thất bại (FAILED.json)')
+JSON_MAX=256*1024*1024
+def private_json(name):
+    raw=km.read_private(os.path.join(RUN,name),f'{name} của run',JSON_MAX)
+    if len(raw)>JSON_MAX: stop(f'{name} quá lớn')
+    return json.loads(raw.decode('utf-8'))
 try:
-    with open(os.path.join(RUN,'result.json'),encoding='utf-8') as fh: env=json.load(fh)
-    with open(os.path.join(RUN,'manifest.json'),encoding='utf-8') as fh: man=json.load(fh)
+    km.lstat_private(RUN,'thư mục run','dir'); km.lstat_private(os.path.join(RUN,'inputs'),'inputs/ của run','dir')
+    env=private_json('result.json'); man=private_json('manifest.json')
+except km.ManifestError as e: stop('run không riêng tư/không đọc an toàn được: '+str(e))
 except (OSError,ValueError) as e: stop(f'không đọc được result/manifest của run: {e}')
 if not isinstance(env,dict) or env.get('schema')!=km.SCHEMA: stop('schema result sai')
 if env.get('status')!='complete': stop(f'status run = {env.get("status")!r}, cần complete')
@@ -47,26 +65,47 @@ _q=[x.get('qid') for r in res for x in r['questions']]
 if None in _q or len(_q)!=len(set(_q)): stop('qid thiếu/trùng (ID câu)')
 # --- run bat bien: marker, schema chinh xac, provenance TINH LAI, inputs ghim, phan tich lai ---
 import run as producer, kd_runner
-try:
-    with open(os.path.join(RUN,'COMPLETE.json'),encoding='utf-8') as fh: marker=json.load(fh)
-except (OSError,ValueError): stop('thiếu/hỏng COMPLETE.json (run chưa hoàn tất)')
+try: marker=private_json('COMPLETE.json')
+except (km.ManifestError,OSError,ValueError) as e: stop(f'thiếu/hỏng COMPLETE.json (run chưa hoàn tất): {e}')
 if not isinstance(marker,dict) or set(marker)!=km.MARKER_KEYS or marker.get('run_id')!=env['run_id']: stop('COMPLETE.json sai schema/run_id')
 if set(env)!=km.ENV_KEYS: stop(f'result.json sai schema (thừa {sorted(set(env)-km.ENV_KEYS)}, thiếu {sorted(km.ENV_KEYS-set(env))})')
 if (marker['manifest_digest'],marker['result_digest'],marker['env_digest'])!=(env['manifest_digest'],km.result_digest(env),km.env_digest(env)):
     stop('COMPLETE.json không khớp digest manifest/result/env (bị sửa sau khi hoàn tất?)')
 if env['n_files']!=64: stop(f'n_files = {env["n_files"]!r}, cần 64')
+# --- (a) nhat quan cuc bo cua provenance: ban sao marker trong run phai khop manifest cua run ---
 _prov=env['manifest_provenance']
 _gens={e.get('generation') for e in man}
-if _prov not in ({'schema':'legacy','verified':False,'generation':None},{'schema':'generation','verified':True,'generation':next(iter(_gens))}) \
-   or (_prov['schema']=='legacy')!=(_gens=={None}) or len(_gens)!=1:
+_mpath=os.path.join(RUN,km.GEN_MARKER)
+if _prov==km.LEGACY_PROV and _gens=={None}:
+    if os.path.lexists(_mpath): stop('run legacy nhưng có GENERATION.json (không được nâng cấp bằng sửa metadata)')
+    LINEAGE='LEGACY – không có marker generation; nguồn gốc CHƯA xác thực (không dùng làm kết quả chính thức)'
+elif (isinstance(_prov,dict) and set(_prov)==km.PROV_KEYS and _prov['schema']=='generation' and len(_gens)==1
+      and _prov['generation']==next(iter(_gens)) and isinstance(_prov['generation'],str) and km.GEN_ID.fullmatch(_prov['generation'])
+      and _prov['privacy'] in (km.PRIVACY,'posix-owner-only')):
+    try:
+        _raw=km.read_private(_mpath,f'{km.GEN_MARKER} của run',km.MARKER_MAX)
+        _sha=km.check_marker(_raw,_prov['generation'],man)
+    except km.ManifestError as e: stop('bản sao marker generation trong run không hợp lệ: '+str(e))
+    if _sha!=_prov['marker_sha256']: stop('bản sao GENERATION.json trong run ≠ marker_sha256 đã ghi lúc chạy')
+    LINEAGE=('STAGING – chỉ nhất quán cục bộ (marker + bytes ghim + phân tích lại); nguồn gốc Drive CHƯA xác thực độc lập '
+             '(cần --expect-marker-sha256/--expect-manifest-digest từ operator)')
+else:
     stop(f'manifest_provenance sai/không khớp manifest của run: {_prov!r}')
-PROV=('generation '+_prov['generation']+' (marker đã xác minh lúc chạy)') if _prov['verified'] else 'LEGACY – CHƯA xác minh generation (không dùng làm kết quả chính thức)'
+# --- (b) nguon goc: CHI tu pin ngoai do operator cap, khong bao gio tu gia tri trong run ---
+if A.expect_marker_sha256 is not None or A.expect_manifest_digest is not None:
+    if _prov['schema']!='generation': stop('run legacy không có marker: không thể đối chiếu pin nguồn gốc')
+    if not (A.expect_marker_sha256 and A.expect_manifest_digest): stop('cần cả --expect-marker-sha256 và --expect-manifest-digest')
+    if (A.expect_marker_sha256,A.expect_manifest_digest)!=(_prov['marker_sha256'],env['manifest_digest']):
+        stop('marker/manifest của run KHÔNG khớp pin ngoài do operator cấp – từ chối')
+    LINEAGE=(f'khớp pin ngoài do operator cấp (marker {A.expect_marker_sha256[:12]}…, manifest {A.expect_manifest_digest[:12]}…); '
+             'chỉ có giá trị nếu pin được lưu ngoài quyền ghi của UID chạy pipeline')
+PROV=LINEAGE
 if env['code_sha']!=km.code_sha(): stop('code_sha của run ≠ mã nguồn hiện tại (tính lại, không tin khai báo)')
 if (env['git_revision'],env['git_dirty'])!=km.git_provenance(): stop('git revision/dirty của run ≠ git hiện tại')
 if env['config']!=json.loads(json.dumps(producer.config())): stop('config/phiên bản công cụ của run ≠ cấu hình hiện tại')
 fresh={}
 for e in producer.order(man):
-    try: data=km.snapshot(dict(e,local_abs=os.path.join(RUN,'inputs',producer.input_name(e))))
+    try: data=km.snapshot(dict(e,local_abs=os.path.join(RUN,'inputs',producer.input_name(e))),private=True)
     except (OSError,km.ManifestError) as x: stop(f'inputs của run không khớp sha256/size manifest: {x}')
     try: fresh[e['slot']]=producer.build_result(e,kd_runner.analyze_isolated(data))
     except Exception as x: stop(f'phân tích lại {e["slot"]} lỗi: {x}')
@@ -131,7 +170,7 @@ must(sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong'],'tong theo le
 must(len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res),'ID cau trung')
 print(dict(zip(HEAD,vals(c),strict=True)))
 run=wb.create_sheet('Run',0)
-for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('manifest_provenance',PROV),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
+for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('local_integrity','đạt: inputs ghim + phân tích lại khớp result; marker copy khớp manifest' if _prov['schema']=='generation' else 'đạt: inputs ghim + phân tích lại khớp result'),('source_lineage',PROV),('generation',str(_prov['generation'])),('marker_sha256',str(_prov['marker_sha256'])),('privacy',str(_prov['privacy'] or km.PRIVACY)),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
     run.append([k,v])
 run['A1'].value,run['B1'].value='run_id',env['run_id']
 fd,tmp=tempfile.mkstemp(prefix='.xl.',suffix='.xlsx',dir=os.path.dirname(os.path.abspath(OUT)))
@@ -149,3 +188,4 @@ except BaseException:
     raise
 for k in sorted(k for k in agg if k[0]=='hk'): print(k, vals(agg[k]))
 print(len(chk))
+print('source_lineage:',PROV)

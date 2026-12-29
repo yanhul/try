@@ -1,11 +1,14 @@
 """Kiem dem: phan tich 64 DOCX trong manifest thanh MOT run bat bien.
 
 Usage: python run.py [--manifest g4.json] [--runs-dir runs] [--require-generation]
+                     [--expect-marker-sha256 SHA --expect-manifest-digest SHA]   (pin do operator cap NGOAI run)
 runs/ (0700) /<run_id>/ (0700)
   manifest.json   ban sao manifest da xac minh (id, version, sha256, size, generation)
   inputs/<sha256>.docx  BAN SAO DOC LAP (0600, ghi atomic + fsync) cua dung bytes da kiem sha256 va da phan tich;
                   khong hardlink/reflink nen sua file nguon sau run khong doi snapshot
-  result.json     ... manifest_provenance: generation da xac minh marker, hoac legacy CHUA xac minh
+  GENERATION.json ban sao DUNG bytes marker da kiem luc doc (chi khi manifest la generation)
+  result.json     ... manifest_provenance {schema, generation, marker_sha256, privacy}: chi la nhat quan cuc bo;
+                  nguon goc chi duoc xac thuc khi doi chieu pin ngoai (--expect-*) – run khong tu nhan 'verified'
   result.json     envelope: schema, run_id, manifest/code/git/config, 64 ket qua
   COMPLETE.json   ghi CUOI CUNG: run_id + manifest/result/env digest
 That bai -> FAILED.json, khong co result/COMPLETE; cac run cu khong bi dong vao.
@@ -83,7 +86,9 @@ def main(argv=None):
     ap.add_argument('--manifest', default='g4.json')
     ap.add_argument('--runs-dir', default='runs')
     ap.add_argument('--require-generation', action='store_true',
-                    help='từ chối manifest legacy (không có generation đã xác minh) – dùng cho run chính thức')
+                    help='từ chối manifest legacy (không có generation)')
+    ap.add_argument('--expect-marker-sha256', help='SHA256 của GENERATION.json do operator/controller độc lập cấp (ngoài run)')
+    ap.add_argument('--expect-manifest-digest', help='manifest digest do operator/controller độc lập cấp (ngoài run)')
     a = ap.parse_args(argv)
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
     run_dir = os.path.join(a.runs_dir, run_id)
@@ -95,14 +100,20 @@ def main(argv=None):
         print(f'DỪNG – không tạo được thư mục run riêng: {x}', file=sys.stderr)
         return 2
     try:
-        entries, prov = km.load_manifest(a.manifest, with_provenance=True)
-        if a.require_generation and not prov['verified']:
-            raise km.ManifestError('manifest legacy không có generation đã xác minh (--require-generation)')
+        entries, prov, marker = km.load_manifest(a.manifest, with_provenance=True)
+        pinned = a.expect_marker_sha256 is not None or a.expect_manifest_digest is not None
+        if (a.require_generation or pinned) and prov['schema'] != 'generation':
+            raise km.ManifestError('manifest legacy không có generation (--require-generation/--expect-*)')
+        if pinned and (a.expect_marker_sha256 != prov['marker_sha256'] or a.expect_manifest_digest != km.canonical_digest(entries)):
+            raise km.ManifestError('marker/manifest không khớp pin ngoài do operator cấp (cần cả --expect-marker-sha256 và '
+                                   '--expect-manifest-digest) – dừng trước phân tích')
+        if marker is not None:
+            km.atomic_write_bytes(os.path.join(run_dir, km.GEN_MARKER), marker)   # bản sao đúng bytes marker đã kiểm
         km.atomic_write_json(os.path.join(run_dir, 'manifest.json'), manifest_copy(entries))
         res, errs = [], []
         for e in order(entries):
             try:
-                data = km.snapshot(e)                    # bytes doc 1 lan, da khop size + sha256 manifest
+                data = km.snapshot(e, private=prov['schema'] == 'generation')   # 1 lan, FD O_NOFOLLOW, khop size + sha256
                 pin_input(e, data, os.path.join(run_dir, 'inputs'))
                 res.append(build_result(e, kd_runner.analyze_isolated(data)))   # tien trinh rieng, timeout/bo nho
             except Exception as x:

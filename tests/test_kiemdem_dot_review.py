@@ -489,7 +489,9 @@ def listing():
                        modifiedTime="2026-09-10T00:00:00Z"))
         blobs[fid] = docx_bytes(heading("Test") + tbl(HEAD, q("1", body=f"cat {i}")))
     # md5Checksum = real md5 of the bytes (dl.py now verifies Drive md5 when Drive provides one)
-    meta = {f["id"]: {"modifiedTime": f["modifiedTime"], "md5Checksum": hashlib.md5(blobs[f["id"]]).hexdigest()} for f in fs}
+    # truthful fake Drive metadata: id, mimeType and size of the binary DOCX are bound too (dl.version checks them)
+    meta = {f["id"]: {"id": f["id"], "mimeType": f["mimeType"], "modifiedTime": f["modifiedTime"],
+                      "md5Checksum": hashlib.md5(blobs[f["id"]]).hexdigest(), "size": str(len(blobs[f["id"]]))} for f in fs}
     return fs, blobs, meta
 
 
@@ -542,6 +544,7 @@ def test_dl_corrupt_download_keeps_previous_manifest(tmp_path, bad):
     blobs["d010"] = bad
     meta["d010"]["modifiedTime"] = fs[10]["modifiedTime"] = "2026-09-13T00:00:00Z"
     meta["d010"]["md5Checksum"] = hashlib.md5(bad).hexdigest()       # Drive reports the md5 of the (corrupt) bytes
+    meta["d010"]["size"] = str(len(bad))
     with pytest.raises(kd_zip.DocxError):
         build(tmp_path, fs, blobs, FakeDrive(meta))
     assert (tmp_path / "g4.json").read_bytes() == before
@@ -551,6 +554,7 @@ def test_dl_duplicate_drive_content_is_refused(tmp_path):
     fs, blobs, meta = listing()
     blobs["d007"] = blobs["d006"]
     meta["d007"]["md5Checksum"] = meta["d006"]["md5Checksum"]
+    meta["d007"]["size"] = meta["d006"]["size"]
     with pytest.raises(Exception, match="xác minh"):
         build(tmp_path, fs, blobs, FakeDrive(meta))
     assert not (tmp_path / "g4.json").exists()
