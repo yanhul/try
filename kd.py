@@ -367,6 +367,35 @@ def analyze_question(rows, comp, colmap):
     res['group'] = grp
     return res
 
+STT_HEADER = re.compile(r'^(\d+\s*)?(câu|stt)$')    # o tieu de cot STT: "STT", "Câu", "2 Câu", "8 câu" (khong phai "Câu 1")
+
+def header_map(cells, states=('old', 'new')):
+    """Nhan dien MOT hang tieu de cot. Tra (colmap | None, so cau ghi o tieu de | None).
+    Dung chung cho: bang moi, quyet dinh tiep noi bang, va hang tieu de lap giua bang."""
+    m, expect = {}, None
+    for gcol, tc, _ in cells:
+        ht = norm(cell_text(tc, states))
+        for k, rx in HEAD_KEYS:
+            if re.search(rx, ht) and k not in m.values(): m[gcol] = k; break
+        mm = re.match(r'(\d+)\s*câu', ht)
+        if mm: expect = int(mm.group(1))
+    if 'stt' not in m.values() and ('disp' in m.values() or 'audio' in m.values()) and len(cells) >= 2:
+        empt = [g for g, tc, _ in cells if g not in m and not cell_text(tc, states)]
+        if empt and empt[0] == cells[0][0]:
+            m[empt[0]] = 'stt'
+            if len(empt) > 1 and empt[1] == cells[1][0]: m[empt[1]] = 'act'
+    ok = 'stt' in m.values() and set(m.values()) & {'disp', 'act', 'img', 'word'}
+    return (m if ok else None), expect
+
+def is_header_row(cells, states=('old', 'new')):
+    """Hang tieu de THAT (chat hon header_map): o STT phai dung dang tieu de (STT/Câu/"N Câu"), khong phai so cau."""
+    m, _ = header_map(cells, states)
+    if m is None: return False
+    for g, tc, _ in cells:
+        if m.get(g) == 'stt':
+            return bool(STT_HEADER.match(norm(cell_text(tc, states))))   # o STT rong: khong du chung cu la tieu de
+    return False
+
 def has_header(tbl):
     rows = [tr for tr in tbl.findall(q('tr')) if row_state(tr) == 'present'][:4]   # hang khong ton tai khong lam header
     for tr in rows:
@@ -460,7 +489,12 @@ def analyze(src):
                 hstates = ('old', 'new', 'gone') if whole_deleted else ('old', 'new')
                 first = row_cells(present[0]) if present else []
                 ft = norm(cell_text(first[0][1])) if first else ''     # chu thay tai han, khong phai XML tho
-                if tables and tables[-1].get('colmap') and STT_START.match(ft) and tables[-1]['comp'].startswith(comp or '?'):
+                c = (comp or '?') + (f' {sub}' if sub and comp in ('Quiz', "Let's read/listen") else '')
+                # Tiep noi bang (bang bi tach khong co tieu de): CHI khi hang song dau tien KHONG phai tieu de that
+                # (cung ham nhan dien tieu de voi bang moi) va DUNG hop phan + muc do (so sanh day du, khong startswith).
+                # Bang co tieu de moi (vd. "2 Câu | Hoạt động | Câu hỏi") luon la bang rieng; hang tieu de bi bo qua.
+                if (tables and tables[-1].get('colmap') and STT_START.match(ft) and tables[-1]['comp'] == c
+                        and not is_header_row(first)):
                     colmap = tables[-1]['colmap']; cont = tables[-1]
                 else: cont = None
                 for tr in trs:
@@ -468,20 +502,14 @@ def analyze(src):
                     rstate = row_state(tr)
                     if colmap is None:
                         if rstate != 'present' and not whole_deleted: continue   # hang da xoa/khong ton tai khong lam header
-                        m = {}
-                        for gcol, tc, _ in cells:
-                            ht = norm(cell_text(tc, hstates))
-                            for k, rx in HEAD_KEYS:
-                                if re.search(rx, ht) and k not in m.values(): m[gcol] = k; break
-                            mm = re.match(r'(\d+)\s*câu', ht)
-                            if mm: expect = int(mm.group(1))
-                        if 'stt' not in m.values() and ('disp' in m.values() or 'audio' in m.values()) and len(cells) >= 2:
-                            empt = [g for g, tc, _ in cells if g not in m and not cell_text(tc, hstates)]
-                            if empt and empt[0] == cells[0][0]:
-                                m[empt[0]] = 'stt'
-                                if len(empt) > 1 and empt[1] == cells[1][0]: m[empt[1]] = 'act'
-                        if 'stt' in m.values() and set(m.values()) & {'disp', 'act', 'img', 'word'}:
-                            colmap = m
+                        m, ex = header_map(cells, hstates)
+                        if ex is not None: expect = ex
+                        if m is not None: colmap = m
+                        continue
+                    # hang tieu de THAT o giua bang (vd. "8 Câu | Hoạt động | Câu hỏi" lap lai): khong phai cau hoi
+                    hst = ('old', 'new') if rstate == 'present' else ('old', 'new', 'gone')
+                    if is_header_row(cells, hst):
+                        tnotes.append(f'{comp or "?"}: dòng tiêu đề lặp giữa bảng không tính là câu – cần xác minh')
                         continue
                     # live check: row inserted after deadline?
                     if not any(classify_run(ri)[0] for _, tc, v in cells for ri in cell_runs(tc) if not ri.get('br')):
@@ -509,7 +537,6 @@ def analyze(src):
                     else:
                         pre.append(cells)                    # dong truoc cau 1 (vi du/huong dan): khong phai cau
                 if qrows: qs.append(qrows)
-                c = (comp or '?') + (f' {sub}' if sub and comp in ('Quiz', "Let's read/listen") else '')
                 if colmap is None:
                     nnum = sum(1 for tr in trs if (rc := row_cells(tr)) and STT_START.match(norm(cell_text(rc[0][1]))))
                     if nnum: tnotes.append(f'{c}: bảng có {nnum} dòng đánh số nhưng không nhận diện được cột (STT/câu hỏi) – bỏ qua, cần xác minh')
