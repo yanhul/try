@@ -327,17 +327,19 @@ def test_manifest_pointer_owned_by_other_uid_is_refused(tmp_path, monkeypatch):
     build(tmp_path, fs, blobs, meta)
     real = os.getuid()
     monkeypatch.setattr(km.os, "getuid", lambda: real + 1)
-    with pytest.raises(km.ManifestError, match="UID"):
+    with pytest.raises(km.ManifestError, match=r"manifest g4\.json: thuộc UID"):   # the pointer itself, before the generation
         km.load_manifest(tmp_path / "g4.json")
 
 
 @posix_only
-def test_public_listing_file_is_refused_by_dl_main(tmp_path):
+def test_public_listing_file_is_refused_by_dl_main(tmp_path, capsys):
     fs, _, _ = listing("100")
     lst = tmp_path / "files.json"
     lst.write_text(json.dumps(fs), encoding="utf-8")
     os.chmod(lst, 0o644)
     assert dl.main(["--files", str(lst), "--out-dir", str(tmp_path / "g4"), "--manifest", str(tmp_path / "g4.json")]) == 2
+    err = capsys.readouterr().err
+    assert "listing" in err and "mode" in err
     assert not (tmp_path / "g4.json").exists()
 
 
