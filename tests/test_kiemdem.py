@@ -174,8 +174,9 @@ def _xl(run_dir, out, optimize=False):
 
 def test_xl_text_starting_with_equals_is_not_a_formula(tmp_path):
     from openpyxl import load_workbook
-    run_dir = make_run(tmp_path)
-    rewrite_run(run_dir, edit_env=lambda env: env["results"][0]["questions"][0].update(stt='=HYPERLINK("http://x","y")'))
+    # the '=' text must come from a real DOCX (xl.py re-analyses the pinned inputs; a tampered result is refused)
+    from kiemdem_fixtures import HEAD, heading, q, tbl
+    run_dir = make_run(tmp_path, lambda s, i: heading("Test") + tbl(HEAD, q('=1+HYPERLINK("http://x","y")' if i == 0 else "1", body=f"cat {i}")))
     p = _xl(run_dir, tmp_path / "out.xlsx")
     assert p.returncode == 0, p.stderr
     ws = load_workbook(tmp_path / "out.xlsx")["Chi tiết"]
@@ -203,7 +204,7 @@ def test_xl_invariants_hold_under_python_O(tmp_path):
 
 # ---------- whole bug classes, checked statically on the scripts ----------
 
-SCRIPTS = ["kd.py", "kd_zip.py", "kd_manifest.py", "dl.py", "xl.py", "run.py", "gd.py"]
+SCRIPTS = ["kd.py", "kd_zip.py", "kd_manifest.py", "kd_runner.py", "dl.py", "xl.py", "run.py", "gd.py"]
 
 
 def _calls(name):

@@ -47,6 +47,23 @@ def _is_xml(name):
     return name.lower().endswith(('.xml', '.rels'))
 
 
+def _precheck_eocd(data, lim):
+    """Doc End-Of-Central-Directory TRUOC khi zipfile cap phat: gioi han so entry va kich thuoc central dir."""
+    tail = data[-(22 + 65535):]
+    i = tail.rfind(b'PK\x05\x06')
+    if i < 0 or len(tail) - i < 22:
+        raise DocxError('ZIP hỏng: không có End of Central Directory')
+    eocd = tail[i:i + 22]
+    n_disk, n_total = int.from_bytes(eocd[8:10], 'little'), int.from_bytes(eocd[10:12], 'little')
+    cd_size, cd_off = int.from_bytes(eocd[12:16], 'little'), int.from_bytes(eocd[16:20], 'little')
+    if 0xFFFF in (n_disk, n_total) or 0xFFFFFFFF in (cd_size, cd_off):
+        raise DocxError('ZIP64 không được hỗ trợ cho DOCX (vượt giới hạn entries/kích thước)')
+    if max(n_disk, n_total) > lim['entries']:
+        raise DocxError(f'{max(n_disk, n_total)} entries (central directory) > giới hạn entries {lim["entries"]}')
+    if cd_size > len(data) or cd_off + cd_size > len(data):
+        raise DocxError('ZIP hỏng: central directory vượt kích thước file')
+
+
 def read_docx(data, want=WANTED, limits=None):
     """Validate the whole archive and return {name: bytes} for the wanted parts present."""
     lim = globals()['limits']() if limits is None else limits
@@ -54,6 +71,7 @@ def read_docx(data, want=WANTED, limits=None):
         raise DocxError('read_docx cần bytes (một snapshot duy nhất)')
     if len(data) > lim['docx']:
         raise DocxError(f'DOCX {len(data)} byte > giới hạn docx {lim["docx"]}')
+    _precheck_eocd(bytes(data), lim)
     try:
         zf = zipfile.ZipFile(io.BytesIO(bytes(data)))
         infos = zf.infolist()

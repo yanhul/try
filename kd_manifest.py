@@ -15,9 +15,13 @@ import kd_zip
 
 EXPECTED_SLOTS = frozenset({f'U{u} L{l}' for u in range(1, 21) for l in (1, 2, 3)} | {f'R{i}' for i in range(1, 5)})
 FIELDS = ('id', 'name', 'path', 'slot', 'local', 'modifiedTime', 'sha256', 'size')
-DIGEST_FIELDS = ('id', 'name', 'path', 'slot', 'modifiedTime', 'sha256', 'size')
+OPTIONAL_FIELDS = ('md5Checksum', 'generation', 'mimeType')      # version metadata, carried and digested when present
+DIGEST_FIELDS = ('id', 'name', 'path', 'slot', 'modifiedTime', 'sha256', 'size') + OPTIONAL_FIELDS
 SCHEMA = 'kiemdem-result/1'
-CODE_FILES = ('kd.py', 'kd_zip.py', 'kd_manifest.py', 'run.py', 'xl.py')
+CODE_FILES = ('kd.py', 'kd_zip.py', 'kd_manifest.py', 'kd_runner.py', 'run.py', 'xl.py')
+ENV_KEYS = frozenset({'schema', 'status', 'run_id', 'created_at', 'manifest_digest', 'code_sha', 'git_revision', 'git_dirty',
+                      'config', 'n_files', 'results'})
+MARKER_KEYS = frozenset({'run_id', 'manifest_digest', 'result_digest', 'env_digest'})
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -27,17 +31,45 @@ class ManifestError(ValueError):
         super().__init__('; '.join(self.problems))
 
 
+# Token rieng: chu cai khong dinh truoc bang chu/so, so khong dinh sau bang so (L10 khong bi doc thanh L1)
+_TOK = re.compile(r'(?<![A-Za-z0-9])(U|L)(\d+)(?![0-9])')
+_REV = re.compile(r'(?<![A-Za-z0-9])review[\s_-]*(\d+)(?![0-9])', re.I)
+
+
 def slot_from_name(name):
-    m = re.search(r'review\s*(\d)', name, re.I)
-    if m: return f'R{m.group(1)}'
-    u, l = re.search(r'U\s*(\d+)', name), re.search(r'L\s*(\d)', name)
-    if not (u and l): raise ManifestError(f'không đọc được slot (Unit/Lesson) từ tên file: {name}')
-    return f'U{int(u.group(1))} L{l.group(1)}'
+    """Ten file -> slot, CHAT: dung 1 Unit + 1 Lesson, hoac dung 1 Review (khong kem U/L);
+    khong so 0 dau, khong ngoai pham vi U1-20 L1-3 R1-4."""
+    stem = re.sub(r'\.docx$', '', name, flags=re.I)
+    toks = _TOK.findall(stem); revs = _REV.findall(stem)
+    us = [n for k, n in toks if k == 'U']; ls = [n for k, n in toks if k == 'L']
+
+    def num(raw, lo, hi, what):
+        if raw.startswith('0') or not lo <= int(raw) <= hi:
+            raise ManifestError(f'{name}: slot {what}{raw} ngoài phạm vi {lo}-{hi} hoặc có số 0 đầu')
+        return int(raw)
+    if revs:
+        if len(revs) != 1 or us or ls:
+            raise ManifestError(f'{name}: slot mơ hồ – nhiều/mâu thuẫn token Review/Unit/Lesson')
+        return f'R{num(revs[0], 1, 4, "Review ")}'
+    if len(us) != 1 or len(ls) != 1:
+        raise ManifestError(f'{name}: cần đúng 1 token U và 1 token L (thấy U={us}, L={ls}) – không đọc được slot')
+    return f'U{num(us[0], 1, 20, "U")} L{num(ls[0], 1, 3, "L")}'
+
+
+# Quy tac HK (versioned). Xac nhan tren manifest that 2026-11-29: 32 file HK 1 / 32 file HK 2, khop 100%.
+# Neu quy dinh nghiep vu doi, tang version va sua bang nay – khong tu suy dien.
+HK_RULES_VERSION = 'gs4-hk-v1: HK1 = U1-U10 + R1-R2; HK2 = U11-U20 + R3-R4'
+
+
+def expected_hk(slot):
+    if slot.startswith('R'):
+        return 'HK1' if int(slot[1:]) <= 2 else 'HK2'
+    return 'HK1' if int(slot.split()[0][1:]) <= 10 else 'HK2'
 
 
 def hk_from_path(path):
-    hks = [h for h in ('1', '2') if f'/HK {h}/' in path]
-    if len(hks) != 1: raise ManifestError(f'không xác định được HK từ đường dẫn: {path}')
+    hks = [h for h in ('1', '2') if re.search(rf'/HK {h}/', path)]
+    if len(hks) != 1: raise ManifestError(f'không xác định được HK (thiếu hoặc mơ hồ) từ đường dẫn: {path}')
     return 'HK' + hks[0]
 
 
@@ -53,6 +85,30 @@ def canonical_digest(entries):
     rows = sorted(({k: e.get(k) for k in DIGEST_FIELDS} for e in entries), key=lambda e: str(e['slot']))
     blob = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(blob).hexdigest()
+
+
+def _digest(obj):
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def result_digest(env):
+    return _digest(env.get('results'))
+
+
+def env_digest(env):
+    return _digest({k: v for k, v in env.items() if k != 'results'})
+
+
+def git_provenance():
+    """(HEAD revision, pipeline files dirty?) doc tu git – khong tin khai bao; (None, None) neu khong phai git checkout"""
+    import subprocess
+    try:
+        rev = subprocess.run(['git', '-C', HERE, 'rev-parse', 'HEAD'], capture_output=True, text=True, timeout=30)
+        if rev.returncode != 0: return None, None
+        st = subprocess.run(['git', '-C', HERE, 'status', '--porcelain', '--', *CODE_FILES], capture_output=True, text=True, timeout=30)
+        return rev.stdout.strip(), bool(st.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None, None
 
 
 def code_sha():
@@ -89,7 +145,10 @@ def validate(entries, base_dir='.', check_files=True):
             if slot_from_name(e['name']) != e['slot']:
                 p.append(f'{e["name"]}: tên file ứng slot {slot_from_name(e["name"])} ≠ slot ghi {e["slot"]}')
         except ManifestError as x: p.extend(x.problems)
-        try: hk_from_path(e['path'])
+        try:
+            hk = hk_from_path(e['path'])
+            if e['slot'] in EXPECTED_SLOTS and hk != expected_hk(e['slot']):
+                p.append(f'{e["name"]}: đường dẫn {hk} ≠ HK của slot {e["slot"]} ({expected_hk(e["slot"])}, {HK_RULES_VERSION})')
         except ManifestError as x: p.extend(x.problems)
     for key, label in (('id', 'Drive id'), ('path', 'path'), ('sha256', 'sha256')):
         seen = {}

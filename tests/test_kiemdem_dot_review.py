@@ -488,7 +488,8 @@ def listing():
                        mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                        modifiedTime="2026-09-10T00:00:00Z"))
         blobs[fid] = docx_bytes(heading("Test") + tbl(HEAD, q("1", body=f"cat {i}")))
-    meta = {f["id"]: {"modifiedTime": f["modifiedTime"], "md5Checksum": "m" + f["id"]} for f in fs}
+    # md5Checksum = real md5 of the bytes (dl.py now verifies Drive md5 when Drive provides one)
+    meta = {f["id"]: {"modifiedTime": f["modifiedTime"], "md5Checksum": hashlib.md5(blobs[f["id"]]).hexdigest()} for f in fs}
     return fs, blobs, meta
 
 
@@ -539,6 +540,7 @@ def test_dl_corrupt_download_keeps_previous_manifest(tmp_path, bad):
     before = (tmp_path / "g4.json").read_bytes()
     blobs["d010"] = bad
     meta["d010"]["modifiedTime"] = fs[10]["modifiedTime"] = "2026-09-13T00:00:00Z"
+    meta["d010"]["md5Checksum"] = hashlib.md5(bad).hexdigest()       # Drive reports the md5 of the (corrupt) bytes
     with pytest.raises(kd_zip.DocxError):
         build(tmp_path, fs, blobs, FakeDrive(meta))
     assert (tmp_path / "g4.json").read_bytes() == before
@@ -547,6 +549,7 @@ def test_dl_corrupt_download_keeps_previous_manifest(tmp_path, bad):
 def test_dl_duplicate_drive_content_is_refused(tmp_path):
     fs, blobs, meta = listing()
     blobs["d007"] = blobs["d006"]
+    meta["d007"]["md5Checksum"] = meta["d006"]["md5Checksum"]
     with pytest.raises(Exception, match="xác minh"):
         build(tmp_path, fs, blobs, FakeDrive(meta))
     assert not (tmp_path / "g4.json").exists()

@@ -454,6 +454,10 @@ def analyze(src):
                 colmap, expect, qrows, qs, pre = None, None, [], [], []
                 vm = {}   # gridcol -> o goc (vMerge restart) gan nhat cua cot
                 present = [tr for tr in trs if row_state(tr) == 'present']
+                # ca bang da bi xoa truoc han (vd. hang layout cha bi xoa): doc tieu de CU chi de ghi record BO,
+                # moi noi dung deu 'gone' nen khong co gi duoc tinh song
+                whole_deleted = bool(trs) and not present
+                hstates = ('old', 'new', 'gone') if whole_deleted else ('old', 'new')
                 first = row_cells(present[0]) if present else []
                 ft = norm(cell_text(first[0][1])) if first else ''     # chu thay tai han, khong phai XML tho
                 if tables and tables[-1].get('colmap') and STT_START.match(ft) and tables[-1]['comp'].startswith(comp or '?'):
@@ -463,16 +467,16 @@ def analyze(src):
                     cells = row_cells(tr)
                     rstate = row_state(tr)
                     if colmap is None:
-                        if rstate != 'present': continue                # hang da xoa/khong ton tai khong lam header
+                        if rstate != 'present' and not whole_deleted: continue   # hang da xoa/khong ton tai khong lam header
                         m = {}
                         for gcol, tc, _ in cells:
-                            ht = norm(cell_text(tc))
+                            ht = norm(cell_text(tc, hstates))
                             for k, rx in HEAD_KEYS:
                                 if re.search(rx, ht) and k not in m.values(): m[gcol] = k; break
                             mm = re.match(r'(\d+)\s*câu', ht)
                             if mm: expect = int(mm.group(1))
                         if 'stt' not in m.values() and ('disp' in m.values() or 'audio' in m.values()) and len(cells) >= 2:
-                            empt = [g for g, tc, _ in cells if g not in m and not cell_text(tc)]
+                            empt = [g for g, tc, _ in cells if g not in m and not cell_text(tc, hstates)]
                             if empt and empt[0] == cells[0][0]:
                                 m[empt[0]] = 'stt'
                                 if len(empt) > 1 and empt[1] == cells[1][0]: m[empt[1]] = 'act'
@@ -487,9 +491,11 @@ def analyze(src):
                     stt_gone = ' '.join(cell_text(tc, ('gone',)) for tc in stt_cell).strip() # STT da xoa/gach truoc han
                     # cau moi: STT song bat dau bang so; hoac STT bi xoa het (record BO / co canh bao) – khong dung XML tho
                     starts = STT_START.match(norm(stt_live)) or (not stt_live and STT_START.match(norm(stt_gone)))
-                    if starts:
+                    if starts and rstate == 'present':
                         # DECIDED-BY-AGENT: o (vd. lenh) gop doc qua nhieu cau thuoc VE MOI cau no phu,
                         # nen sua o do tinh cho tung cau (truoc day chi cau dau tien).
+                        # Chi cau con TON TAI tai han moi ke thua o goc: hang da xoa/khong ton tai khong duoc
+                        # "hoi sinh" bang noi dung song cua o goc (giu record BO cua chinh no).
                         cells = [(g, vm[g], False) if v and g in vm and colmap.get(g) != 'stt' else (g, tc, v) for g, tc, v in cells]
                     for g, tc, v in cells:
                         if v: continue

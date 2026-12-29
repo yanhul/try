@@ -1,8 +1,14 @@
-"""Kiem dem -> Excel. Chi doc MOT run da hoan tat va da xac minh.
+"""Kiem dem -> Excel. Chi doc MOT run bat bien da hoan tat va XAC MINH DOC LAP.
 
 Usage: python xl.py RUN_DIR [OUT.xlsx]   (mac dinh RUN_DIR/KiemDem_GS4.xlsx)
-Tu choi neu: thieu/FAILED, schema/status/run_id sai, manifest khong khop digest, ket qua khong dung
-64 slot/id/sha256 cua manifest, phan loai la, qid trung. Ghi file tam roi os.replace.
+Tu choi (khong tao/khong ghi de workbook) neu: thieu COMPLETE.json hoac co FAILED.json; schema result/marker
+khong dung chinh xac; run_id sai; digest manifest/result/env khong khop marker; code_sha, git revision,
+config/phien ban cong cu cua run khac gia tri TINH LAI hien tai; n_files/64 slot/id/hash sai; inputs/<sha>.docx
+khong khop sha256; hoac PHAN TICH LAI tu inputs (cung code) cho ket qua khac result.json.
+Mo hinh de doa: chong sua/tron/thieu ket qua va self-hash tinh lai (vi phan tich lai tu bytes da ghim).
+KHONG chong duoc ke co quyen ghi sua dong thoi ca inputs + manifest + result thanh mot run "hop le" cua
+du lieu gia: viec do chi phat hien duoc bang doi chieu Drive (md5/modifiedTime) hoac chu ky ngoai repo.
+Ghi Excel: file tam cung thu muc -> fsync -> os.replace -> fsync thu muc.
 """
 import json,os,sys,collections,tempfile
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
@@ -39,6 +45,30 @@ bad=[(r['slot'],x.get('qid'),x.get('group')) for r in res for x in r['questions'
 if bad: stop(f'phân loại (group) lạ: {bad[:5]}')
 _q=[x.get('qid') for r in res for x in r['questions']]
 if None in _q or len(_q)!=len(set(_q)): stop('qid thiếu/trùng (ID câu)')
+# --- run bat bien: marker, schema chinh xac, provenance TINH LAI, inputs ghim, phan tich lai ---
+import run as producer, kd_runner
+try:
+    with open(os.path.join(RUN,'COMPLETE.json'),encoding='utf-8') as fh: marker=json.load(fh)
+except (OSError,ValueError): stop('thiếu/hỏng COMPLETE.json (run chưa hoàn tất)')
+if not isinstance(marker,dict) or set(marker)!=km.MARKER_KEYS or marker.get('run_id')!=env['run_id']: stop('COMPLETE.json sai schema/run_id')
+if set(env)!=km.ENV_KEYS: stop(f'result.json sai schema (thừa {sorted(set(env)-km.ENV_KEYS)}, thiếu {sorted(km.ENV_KEYS-set(env))})')
+if (marker['manifest_digest'],marker['result_digest'],marker['env_digest'])!=(env['manifest_digest'],km.result_digest(env),km.env_digest(env)):
+    stop('COMPLETE.json không khớp digest manifest/result/env (bị sửa sau khi hoàn tất?)')
+if env['n_files']!=64: stop(f'n_files = {env["n_files"]!r}, cần 64')
+if env['code_sha']!=km.code_sha(): stop('code_sha của run ≠ mã nguồn hiện tại (tính lại, không tin khai báo)')
+if (env['git_revision'],env['git_dirty'])!=km.git_provenance(): stop('git revision/dirty của run ≠ git hiện tại')
+if env['config']!=json.loads(json.dumps(producer.config())): stop('config/phiên bản công cụ của run ≠ cấu hình hiện tại')
+fresh={}
+for e in producer.order(man):
+    try: data=km.snapshot(dict(e,local_abs=os.path.join(RUN,'inputs',producer.input_name(e))))
+    except (OSError,km.ManifestError) as x: stop(f'inputs của run không khớp sha256/size manifest: {x}')
+    try: fresh[e['slot']]=producer.build_result(e,kd_runner.analyze_isolated(data))
+    except Exception as x: stop(f'phân tích lại {e["slot"]} lỗi: {x}')
+try: producer.finalize(list(fresh.values()))
+except km.ManifestError as x: stop('phân tích lại không qua kiểm tra: '+str(x))
+canon=lambda o: json.dumps(o,ensure_ascii=False,sort_keys=True)
+diff=[r.get('slot') for r in res if canon(r)!=canon(fresh.get(r.get('slot')))]
+if diff: stop(f'result.json ≠ phân tích lại từ inputs ở slot {diff[:5]} (câu/qid/phân loại bị sửa?)')
 META={s:km.slot_meta(s,km.hk_from_path(by_slot[s]['path'])) for s in by_slot}   # suy tu slot da xac minh
 def meta(r): return META[r['slot']]
 res.sort(key=lambda r:meta(r)[3])
@@ -95,13 +125,19 @@ must(sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong'],'tong theo le
 must(len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res),'ID cau trung')
 print(dict(zip(HEAD,vals(c),strict=True)))
 run=wb.create_sheet('Run',0)
-for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('code_sha',env.get('code_sha')),('cutoff',env.get('config',{}).get('cutoff')),('created_at',env.get('created_at'))]:
+for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
     run.append([k,v])
 run['A1'].value,run['B1'].value='run_id',env['run_id']
 fd,tmp=tempfile.mkstemp(prefix='.xl.',suffix='.xlsx',dir=os.path.dirname(os.path.abspath(OUT)))
 os.close(fd)
 try:
-    wb.save(tmp); os.replace(tmp,OUT)          # chi luu sau khi qua het bat bien; khong de file do dang
+    wb.save(tmp)                                # chi luu sau khi qua het kiem tra; khong de file do dang
+    with open(tmp,'rb+') as fh: os.fsync(fh.fileno())
+    os.replace(tmp,OUT)
+    if os.name=='posix':
+        dfd=os.open(os.path.dirname(os.path.abspath(OUT)),os.O_RDONLY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
 except BaseException:
     if os.path.exists(tmp): os.unlink(tmp)
     raise

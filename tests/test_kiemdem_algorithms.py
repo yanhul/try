@@ -209,6 +209,33 @@ def test_xl_orders_by_semester_then_lesson(tmp_path):
     assert [o[0] for o in order] == sorted(o[0] for o in order)
 
 
+# B9 – a question whose only content (images) was deleted is a dropped question, not THAY DẠNG
+def test_question_with_all_images_deleted_is_dropped(tmp_path):
+    gone_img = f'<w:del w:id="5" w:author="a" w:date="{IN_TIME}"><w:r><w:drawing/></w:r></w:del>'
+    q = docx(tmp_path, heading("Test") + table([[r("1"), [], gone_img]]))["questions"][0]
+    assert q["group"] == "BỎ"
+
+
+# B2 – an image described by green-highlighted text is still an image: replacing it with a
+# real picture is not "Bổ sung hình" (form change)
+def test_image_placeholder_counts_as_existing_image(tmp_path):
+    placeholder = r("[tranh con mèo]", strike=True, extra='<w:highlight w:val="green"/>')
+    new_img = ins('<w:r><w:drawing/></w:r>')
+    q = docx(tmp_path, heading("Test") + table([[r("1"), r("Look and say."), [placeholder, new_img, r("cat")]]]))["questions"][0]
+    assert q["group"] == "SỬA Hình ảnh/Audio"
+    assert "Bổ sung hình" not in q["notes"]
+
+
+# C12 – a heading that was deleted/struck before the deadline must not switch the component
+@pytest.mark.parametrize("gone_heading", [
+    "<w:p>" + dele("Game") + "</w:p>",
+    "<w:p>" + r("Game", strike=True) + "</w:p>",
+])
+def test_deleted_heading_does_not_switch_component(tmp_path, gone_heading):
+    body = heading("Test") + table([[r("1"), r("Read."), r("cat")]]) + gone_heading + table([[r("2"), r("Read."), r("dog")]])
+    assert [q["comp"] for q in docx(tmp_path, body)["questions"]] == ["Test", "Test"]
+
+
 # Property: Word splits runs arbitrarily (spell-check, rsid). Splitting any run into fragments
 # with identical formatting must never change any result.
 import random  # noqa: E402
