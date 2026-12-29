@@ -6,6 +6,15 @@ from research import campaign_controller
 from research.campaign_controller import controller_command, continuation_allowed, qualifying_bcs, screened_bcs, reconcile_campaign_state
 from research.bc_controller import epoch_seed_failure
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_durable_queue(monkeypatch, tmp_path):
+    # Every test gets its own queue file: reconcile_campaign_state() prunes the queue
+    # against the (test) frontier and must never touch research/bc_queue.json.
+    monkeypatch.setattr(campaign_controller, "QUEUE", tmp_path / "isolated_bc_queue.json")
+
 
 def test_old_screened_count_cannot_resume_without_new_progress():
     assert continuation_allowed(new_screened=0, phase="ACT", last_error=None, terminal_state=False) is False

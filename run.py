@@ -1,7 +1,8 @@
-import json,sys,collections
-sys.path.insert(0,'.')
+import json,sys,os,collections
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))  # kd.py canh script, khong phai thu muc hien hanh
 from kd import analyze
-keep=json.load(open('g4.json')); res=[]; errs=[]
+with open('g4.json',encoding='utf-8') as fh: keep=json.load(fh)
+res=[]; errs=[]
 need={f'U{u} L{l}' for u in range(1,21) for l in (1,2,3)}|{f'R{i}' for i in range(1,5)}
 slots=[f.get('slot') for f in keep]
 if set(slots)!=need or len(slots)!=64: sys.exit(f'DUNG – manifest sai: thieu {sorted(need-set(slots))}, so file {len(slots)}')
@@ -21,7 +22,7 @@ for r in res:
         x['qid']=f"{r.get('slot',r['name'])}|{x['comp']}|{x['stt']}|{'bo' if k[2] else ''}{seen[k]}"
         if seen[k]==2 and not k[2]: stt_dup.append(f"{x['comp']} STT {x['stt']}")
     r['stt_dup']=stt_dup
-json.dump(res,open('g4_res.json','w'),ensure_ascii=False)
+with open('g4_res.json','w',encoding='utf-8') as fh: json.dump(res,fh,ensure_ascii=False)
 G=collections.Counter(); comps=collections.Counter()
 for r in res:
     for x in r['questions']: G[x['group']]+=1; comps[x['comp']]+=1

@@ -2,20 +2,27 @@ import json,re,collections
 from openpyxl import Workbook
 from openpyxl.styles import Font,PatternFill,Alignment
 from openpyxl.utils import get_column_letter
-res=json.load(open('g4_res.json'))
+with open('g4_res.json',encoding='utf-8') as fh: res=json.load(fh)
 SUA=['SỬA Text','SỬA Hình ảnh/Audio','SỬA Text + Hình ảnh/Audio','MỚI','THAY DẠNG']
 def meta(r):
-    n=r['name']; hk='HK1' if '/HK 1/' in r['path'] else 'HK2'
+    n=r['name']; hks=[h for h in ('1','2') if f'/HK {h}/' in r['path']]
+    if len(hks)!=1: raise SystemExit(f'DUNG – khong xac dinh duoc HK tu duong dan: {r["path"]}')
+    hk='HK'+hks[0]
     m=re.search(r'review\s*(\d)',n,re.I)
     if m: return hk,f'Review {m.group(1)}','',100+int(m.group(1))
-    u=int(re.search(r'U\s*(\d+)',n).group(1)); l=re.search(r'L\s*(\d)',n).group(1)
+    mu=re.search(r'U\s*(\d+)',n); ml=re.search(r'L\s*(\d)',n)
+    if not (mu and ml): raise SystemExit(f'DUNG – khong doc duoc Unit/Lesson tu ten file: {n}')
+    u=int(mu.group(1)); l=ml.group(1)
     return hk,f'Unit {u}',f'L{l}',u*10+int(l)
 res.sort(key=lambda r:meta(r)[3])
 wb=Workbook(); H=Font(bold=True,color='FFFFFF'); F=PatternFill('solid',fgColor='4F2A84')
 def sheet(name,head,rows,w=None):
     ws=wb.create_sheet(name); ws.append(head)
     for c in ws[1]: c.font=H; c.fill=F; c.alignment=Alignment(wrap_text=True,vertical='center')
-    for r in rows: ws.append(r)
+    for r in rows:
+        ws.append(r)
+        for c in ws[ws.max_row]:   # chu tu file Word bat dau bang '=' khong duoc thanh cong thuc Excel
+            if isinstance(c.value,str) and c.value.startswith('='): c.data_type='s'
     ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
     for i,_ in enumerate(head,1): ws.column_dimensions[get_column_letter(i)].width=(w or {}).get(i,14)
     return ws
@@ -50,14 +57,16 @@ for r in res:
 xm=[[q.get('qid',''),meta(r)[1],meta(r)[2],q['comp'],q['stt'],q['group'],fl] for r in res for q in r['questions'] for fl in q['flags']]
 sheet('Cần xác minh',['ID câu','Unit','Lesson','Hợp phần','STT','Phân loại tạm','Lý do'],xm,{1:30,7:90})
 sheet('Kiểm tra',['Unit','Lesson','Hợp phần','Số câu tiêu đề','Số câu đếm','Ghi chú'],chk,{6:90})
-# bat bien
+# bat bien (khong dung assert: python -O bo qua -> van luu file sai)
+def must(ok,msg):
+    if not ok: raise SystemExit('DUNG – sai bat bien: '+msg)
 c=agg[('all',)]
-assert c['sua']==sum(c[g] for g in SUA)
+must(c['sua']==sum(c[g] for g in SUA),'tong sua != tong cac loai sua')
 nk=sum(1 for r in res for q in r['questions'] if q['group']=='KHÔNG SỬA')
-assert c['tong']==c['sua']+nk, 'tong != sua + khong sua'
-assert sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong']
-assert len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res)
-print(dict(zip(HEAD,vals(c))))
+must(c['tong']==c['sua']+nk,'tong != sua + khong sua')
+must(sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong'],'tong theo lesson != tong')
+must(len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res),'ID cau trung')
+print(dict(zip(HEAD,vals(c),strict=True)))
 import sys; wb.save(sys.argv[1] if len(sys.argv)>1 else 'KiemDem_GS4.xlsx')   # chi luu sau khi qua het bat bien
 for k in sorted(k for k in agg if k[0]=='hk'): print(k, vals(agg[k]))
 print(len(chk))

@@ -1,7 +1,7 @@
-import sys,json
+import sys,json,os
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-KEY='service_account.json'  # dat file key canh script
+KEY=os.path.join(os.path.dirname(os.path.abspath(__file__)),'service_account.json')  # dat file key canh script (khong commit: .gitignore)
 cr=service_account.Credentials.from_service_account_file(KEY,scopes=['https://www.googleapis.com/auth/drive.readonly'])
 S=build('drive','v3',credentials=cr,cache_discovery=False)
 def ls(fid,path=''):
@@ -15,6 +15,7 @@ def ls(fid,path=''):
         tok=r.get('nextPageToken')
         if not tok: break
 if __name__=='__main__':
-    fs=list(ls(sys.argv[1])); json.dump(fs,open('files.json','w'),ensure_ascii=False,indent=0)
+    fs=list(ls(sys.argv[1]))
+    with open('files.json','w',encoding='utf-8') as fh: json.dump(fs,fh,ensure_ascii=False,indent=0)
     import collections; print(len(fs), collections.Counter(f['mimeType'] for f in fs))
     for f in fs[:40]: print(f['path'], f['modifiedTime'][:10])

@@ -1,6 +1,7 @@
 """Kiem dem khoi luong chinh sua GlobalSpeak 4 theo Quy dinh v05.
 Usage: python3 -I kd.py <docx>... -> in JSON ket qua tung cau (stdout)"""
 import sys, re, json, zipfile, unicodedata
+from datetime import datetime, timezone
 from lxml import etree
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -8,7 +9,33 @@ def q(t): return '{%s}%s' % (W, t)
 EXPERT = {'9900ff', 'ff00ff'}
 BTV = {'0000ff'}
 EDIT = EXPERT | BTV
-DEADLINE = '2026-09-15T23:59:59Z'
+DEADLINE = '2026-09-15T23:59:59Z'  # UTC; mui gio cua han (UTC hay gio VN) la quyet dinh cua chu so huu
+
+# DOCX lay tu Drive la du lieu khong tin cay: khong nap DTD/entity, khong mang (chong XXE / billion laughs)
+PARSER = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
+
+def parse_xml(data, name):
+    root = etree.fromstring(data, PARSER)
+    if root.getroottree().docinfo.doctype:
+        raise ValueError(f'{name}: XML co DOCTYPE/DTD – Word khong tao ra, tu choi doc')
+    return root
+
+def _ts(s):
+    """chuoi ngay Track Changes -> datetime UTC; None neu rong/khong hop le/khong co mui gio"""
+    if not s: return None
+    try: d = datetime.fromisoformat(s.strip().replace('z', 'Z').replace('Z', '+00:00'))
+    except ValueError: return None
+    if d.tzinfo is None: return None   # khong ro mui gio -> khong so sanh duoc voi han
+    return d.astimezone(timezone.utc)
+
+DEADLINE_TS = _ts(DEADLINE)
+
+def when(s):
+    """None -> 'none' (khong co track change); '' / khong hop le -> 'nodate'; 'in' | 'late' so voi han"""
+    if s is None: return 'none'
+    d = _ts(s)
+    if d is None: return 'nodate'
+    return 'late' if d > DEADLINE_TS else 'in'
 
 def norm(s):
     s = unicodedata.normalize('NFC', s).lower().replace('’', "'").replace('‘', "'")
@@ -38,26 +65,27 @@ def run_info(r):
     ins = dl = None
     p = r.getparent()
     while p is not None and p.tag != q('tc'):
-        if p.tag == q('ins'): ins = p.get(q('date'), '')
-        if p.tag == q('del'): dl = p.get(q('date'), '')
+        if p.tag in (q('ins'), q('moveTo')) and ins is None: ins = p.get(q('date'), '')
+        if p.tag in (q('del'), q('moveFrom')) and dl is None: dl = p.get(q('date'), '')
         if p.tag == q('hyperlink') and color in BTV: color = None  # xanh hyperlink khong tinh
         p = p.getparent()
     if color == '0563c1': color = None
     return dict(t=t, color=color, strike=bool(strike), hl=hl, img=img, nimg=nimg, ins=ins, dl=dl)
 
 def classify_run(ri):
-    """-> 'new' | 'old' | 'gone' (gach/xoa) | None (khong ton tai trong pham vi)"""
-    if ri['ins'] is not None and ri['ins'] > DEADLINE:
+    """Trang thai cua run TAI THOI HAN -> ('new'|'old'|'gone'|None, flag).
+    None = chua ton tai tai thoi han (chen sau han)."""
+    wi, wd = when(ri['ins']), when(ri['dl'])
+    if wi == 'late':
         return None, 'ins_late'           # them sau thoi han: coi nhu khong co
-    if (ri['ins'] == '' or ri['dl'] == ''):
-        return ('gone' if ri['dl'] is not None else 'new'), 'nodate'
-    if ri['dl'] is not None:
-        if ri['dl'] > DEADLINE: return 'old', 'del_late'  # xoa sau han: coi nhu con
-        return 'gone', None
-    if ri['strike']: return 'gone', None
-    if ri['color'] in EDIT: return 'new', None
-    if ri['ins'] is not None: return 'new', 'ins'           # track change trong han, khong to mau
-    return 'old', None
+    flag = 'nodate' if 'nodate' in (wi, wd) else None
+    if wd in ('in', 'nodate'):
+        return 'gone', flag               # da xoa truoc han (khong ngay: coi nhu trong han + can xac minh)
+    if wd == 'late' and not flag: flag = 'del_late'   # xoa sau han: tai thoi han van con
+    if ri['strike']: return 'gone', flag
+    if ri['color'] in EDIT: return 'new', flag
+    if wi in ('in', 'nodate'): return 'new', flag or 'ins'   # track change trong han, khong to mau
+    return 'old', flag
 
 # ---------- table / heading parsing ----------
 COMP_RULES = [
@@ -88,12 +116,12 @@ def row_cells(tr):
     trpr = tr.find(q('trPr'))
     if trpr is not None:
         gb = trpr.find(q('gridBefore'))
-        if gb is not None: col += int(gb.get(q('val')))
+        if gb is not None: col += int(gb.get(q('val')) or 0)
     for tc in tr.findall(q('tc')):
         pr = tc.find(q('tcPr')); span = 1; vcont = False
         if pr is not None:
             gs = pr.find(q('gridSpan'))
-            if gs is not None: span = int(gs.get(q('val')))
+            if gs is not None: span = int(gs.get(q('val')) or 1)
             vm = pr.find(q('vMerge'))
             if vm is not None and vm.get(q('val')) in (None, 'continue'): vcont = True
         out.append((col, tc, vcont)); col += span
@@ -127,7 +155,6 @@ def is_media(ri, col):
 def analyze_question(rows, comp, colmap):
     """rows: list of list(gridcol,tc,vcont). -> dict"""
     segs = []  # (col, ri, state)
-    late_ins = False
     flags_pre = []
     for cells in rows:
         for gcol, tc, vcont in cells:
@@ -136,7 +163,6 @@ def analyze_question(rows, comp, colmap):
             for ri in cell_runs(tc):
                 if ri.get('br'): continue
                 st, flag = classify_run(ri)
-                if flag == 'ins_late': late_ins = True
                 if flag == 'nodate' and 'Track Changes không có ngày – cần xác minh' not in flags_pre: flags_pre.append('Track Changes không có ngày – cần xác minh')
                 if st: segs.append((col, ri, st))
     def chars(pred):
@@ -251,8 +277,10 @@ def unwrap(root):
     return root
 
 def analyze(path):
-    z = zipfile.ZipFile(path)
-    root = unwrap(etree.fromstring(z.read('word/document.xml')))
+    with zipfile.ZipFile(path) as z:
+        doc = z.read('word/document.xml')
+        com = z.read('word/comments.xml') if 'word/comments.xml' in z.namelist() else None
+    root = unwrap(parse_xml(doc, 'word/document.xml'))
     body = root.find(q('body'))
     out, tables = [], []
     st = dict(comp=None, sub='')
@@ -318,7 +346,9 @@ def analyze(path):
                     r = analyze_question(rows, c, colmap)
                     if r:
                         out.append(r); n += r['group'] != 'BỎ'
-                if cont: cont['counted'] += n; cont.setdefault('joined', []).append(qs[0] and ''.join(x.text or '' for g, tc, v in qs[0][0] for x in tc.iter(q('t')))[:3])
+                if cont:
+                    cont['counted'] += n
+                    if qs: cont.setdefault('joined', []).append(''.join(x.text or '' for g, tc, v in qs[0][0] for x in tc.iter(q('t')))[:3])
                 else: tables.append(dict(comp=c, expect=expect, counted=n, colmap=colmap))
         st['comp'], st['sub'] = comp, sub
     walk(list(body))
@@ -334,12 +364,13 @@ def analyze(path):
                     x['notes'].append(f'Trùng câu CB {y["stt"]} – không tính (I.8)'); x['group'] = 'TRÙNG CB'; break
     for x in out: x.pop('body', None)
     for t in tables: t.pop('colmap', None)
-    late = sorted({(i.get(q('date')) or '')[:10] for i in root.iter(q('ins')) if (i.get(q('date')) or '') > DEADLINE})
-    late_txt = ''.join(x.text or '' for i in root.iter(q('ins')) if (i.get(q('date')) or '') > DEADLINE for x in i.iter(q('t')))
+    late_ins = [i for i in root.iter(q('ins'), q('moveTo')) if when(i.get(q('date'))) == 'late']
+    late = sorted({(i.get(q('date')) or '')[:10] for i in late_ins})
+    late_txt = ''.join(x.text or '' for i in late_ins for x in i.iter(q('t')))
     fnotes = []
     if late: fnotes.append(f'Track Changes sau thời hạn ({", ".join(late)}), không tính: ' + late_txt[:80])
-    if 'word/comments.xml' in z.namelist():
-        cr = etree.fromstring(z.read('word/comments.xml'))
+    if com is not None:
+        cr = parse_xml(com, 'word/comments.xml')
         for c in cr.iter(q('comment')):
             fnotes.append(f'Comment {(c.get(q("date")) or "")[:10]}: ' + ''.join(x.text or '' for x in c.iter(q('t')))[:120])
     return dict(file=path, questions=out, tables=tables, file_notes=fnotes)
