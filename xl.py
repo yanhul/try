@@ -9,11 +9,11 @@ def meta(r):
     if len(hks)!=1: raise SystemExit(f'DUNG – khong xac dinh duoc HK tu duong dan: {r["path"]}')
     hk='HK'+hks[0]
     m=re.search(r'review\s*(\d)',n,re.I)
-    if m: return hk,f'Review {m.group(1)}','',100+int(m.group(1))
+    if m: return hk,f'Review {m.group(1)}','',(hk,1,int(m.group(1)),0)   # khoa sap xep: HK, unit truoc review
     mu=re.search(r'U\s*(\d+)',n); ml=re.search(r'L\s*(\d)',n)
     if not (mu and ml): raise SystemExit(f'DUNG – khong doc duoc Unit/Lesson tu ten file: {n}')
     u=int(mu.group(1)); l=ml.group(1)
-    return hk,f'Unit {u}',f'L{l}',u*10+int(l)
+    return hk,f'Unit {u}',f'L{l}',(hk,0,u,int(l))   # u*10+l cu: U10 L1 = Review 1 = 101, va bo qua HK
 res.sort(key=lambda r:meta(r)[3])
 wb=Workbook(); H=Font(bold=True,color='FFFFFF'); F=PatternFill('solid',fgColor='4F2A84')
 def sheet(name,head,rows,w=None):

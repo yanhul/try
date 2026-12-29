@@ -5,7 +5,10 @@ from datetime import datetime, timezone
 from lxml import etree
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
 def q(t): return '{%s}%s' % (W, t)
+STYLES = {}   # styleId -> (basedOn, rPr); nap lai moi lan analyze()
+DEFAULT_PSTYLE = [None]
 EXPERT = {'9900ff', 'ff00ff'}
 BTV = {'0000ff'}
 EDIT = EXPERT | BTV
@@ -42,26 +45,77 @@ def norm(s):
     return re.sub(r'\s+', ' ', s).strip()
 
 # ---------- run extraction ----------
+def run_text(r):
+    """chi text TRUC TIEP cua run (khong lay text cua textbox/run long ben trong); tab/xuong dong = khoang trang"""
+    out = []
+    for x in r:
+        if x.tag in (q('t'), q('delText')): out.append(x.text or '')
+        elif x.tag in (q('tab'), q('br'), q('cr')): out.append(' ')
+        elif x.tag == q('noBreakHyphen'): out.append('-')
+    return ''.join(out)
+
+def _nearest(el, tag):
+    a = el.getparent()
+    while a is not None and a.tag != tag: a = a.getparent()
+    return a
+
+def _on(el):
+    return el is not None and el.get(q('val'), 'true') not in ('0', 'false')
+
+def rpr_props(rp):
+    """thuoc tinh dinh dang CO MAT trong mot w:rPr (khong co = khong ghi de)"""
+    d = {}
+    if rp is None: return d
+    c = rp.find(q('color'))
+    if c is not None: d['color'] = (c.get(q('val')) or '').lower()
+    ss = [rp.find(q('strike')), rp.find(q('dstrike'))]
+    if any(x is not None for x in ss): d['strike'] = any(_on(x) for x in ss)
+    v = rp.find(q('vanish'))
+    if v is not None: d['vanish'] = _on(v)
+    h = rp.find(q('highlight'))
+    if h is not None: d['hl'] = h.get(q('val'))
+    sh = rp.find(q('shd'))
+    if 'hl' not in d and sh is not None and (sh.get(q('fill')) or 'auto').lower() not in ('auto', 'ffffff'):
+        d['hl'] = sh.get(q('fill'))
+    return d
+
+def style_props(sid, depth=0):
+    if not sid or sid not in STYLES or depth > 20: return {}
+    based, rp = STYLES[sid]
+    d = style_props(based, depth + 1); d.update(rpr_props(rp)); return d
+
+def load_styles(xml):
+    STYLES.clear(); DEFAULT_PSTYLE[0] = None
+    if xml is None: return
+    for s in parse_xml(xml, 'word/styles.xml').iter(q('style')):
+        sid = s.get(q('styleId')); b = s.find(q('basedOn'))
+        STYLES[sid] = (b.get(q('val')) if b is not None else None, s.find(q('rPr')))
+        if s.get(q('type')) == 'paragraph' and s.get(q('default')) in ('1', 'true'): DEFAULT_PSTYLE[0] = sid
+
 def run_info(r):
-    """-> dict(t, color, strike, hl, img, ins_date, del_date) hoac None"""
-    t = ''.join(x.text or '' for x in r.iter(q('t'), q('delText')))
-    nimg = len(r.findall('.//' + q('drawing'))) + len(r.findall('.//' + q('pict')))
+    """-> dict(t, color, strike, hl, img, nimg, ins, dl) hoac None.
+    Dinh dang lay theo TRANG THAI TAI THOI HAN: rPr truc tiep > style ky tu > style doan;
+    doi dinh dang (rPrChange) sau han -> dung dinh dang cu."""
+    t = run_text(r)
+    nimg = sum(1 for el in r.iter(q('drawing'), q('pict')) if _nearest(el, q('r')) is r)
     img = nimg > 0
     if not t and not img:
         return None
     rp = r.find(q('rPr'))
-    color = strike = hl = None
     if rp is not None:
-        c = rp.find(q('color'))
-        if c is not None: color = (c.get(q('val')) or '').lower()
-        s = rp.find(q('strike'))
-        if s is None: s = rp.find(q('dstrike'))
-        if s is not None and s.get(q('val'), 'true') not in ('0', 'false'): strike = True
-        h = rp.find(q('highlight'))
-        if h is not None: hl = h.get(q('val'))
-        sh = rp.find(q('shd'))
-        if hl is None and sh is not None and (sh.get(q('fill')) or 'auto').lower() not in ('auto', 'ffffff'):
-            hl = sh.get(q('fill'))
+        ch = rp.find(q('rPrChange'))
+        if ch is not None and when(ch.get(q('date'))) == 'late':
+            rp = ch.find(q('rPr'))      # dinh dang nay duoc ap sau han: tai thoi han van la dinh dang cu
+    direct = rpr_props(rp)
+    rs = rp.find(q('rStyle')) if rp is not None else None
+    p = _nearest(r, q('p')); ppr = p.find(q('pPr')) if p is not None else None
+    ps = ppr.find(q('pStyle')) if ppr is not None else None
+    eff = style_props(ps.get(q('val')) if ps is not None else DEFAULT_PSTYLE[0])
+    eff.update(style_props(rs.get(q('val')) if rs is not None else None))
+    eff.update(direct)
+    if eff.get('vanish'):
+        return None                     # chu an: khong phai noi dung hien thi
+    color, strike, hl = eff.get('color'), eff.get('strike'), eff.get('hl')
     ins = dl = None
     p = r.getparent()
     while p is not None and p.tag != q('tc'):
@@ -100,15 +154,20 @@ HEAD_KEYS = [('stt', r'^(\d+\s*)?(câu|stt)$|^(\d+\s*)?(câu|stt)\b(?! hỏi)'),
              ('disp', r'hiển thị|câu hỏi|question|display'), ('dist', r'nhiễu|distractor'),
              ('img', r'^(tranh|hình|ảnh)'), ('word', r'^(từ|chữ|đáp án|câu|lời)')]
 
+STT_START = re.compile(r'^\W*(?:câu|stt)?\s*\d+')
+
 def para_text(p):
-    return ''.join(x.text or '' for x in p.iter(q('t')))
+    """chu cua doan CON HIEN TAI THOI HAN (bo chu xoa/gach trong han, chu chen sau han)"""
+    out = []
+    for r in p.iter(q('r')):
+        if _nearest(r, q('p')) is not p: continue
+        ri = run_info(r)
+        if ri and classify_run(ri)[0] in ('old', 'new'): out.append(ri['t'])
+    return ''.join(out)
 
 def para_live(p):
-    """paragraph co ton tai trong pham vi (khong phai ins sau han)"""
-    for r in p.iter(q('r')):
-        ri = run_info(r)
-        if ri and classify_run(ri)[0] is not None: return True
-    return False
+    """doan co noi dung ton tai tai thoi han"""
+    return bool(para_text(p).strip())
 
 def row_cells(tr):
     """-> list of (gridcol, tc, vmerge_continue)"""
@@ -132,6 +191,7 @@ def cell_runs(tc):
     for p in tc.iter(q('p')):
         for r in p.iter(q('r')):
             if r.getparent().tag == q('r'): continue
+            if _nearest(r, q('p')) is not p: continue   # run cua textbox: duoc dem o doan cua chinh no
             ri = run_info(r)
             if ri: res.append(ri)
         res.append(dict(t='\n', color=None, strike=False, hl=None, img=False, ins=None, dl=None, br=True))
@@ -155,49 +215,58 @@ def is_media(ri, col):
 def analyze_question(rows, comp, colmap):
     """rows: list of list(gridcol,tc,vcont). -> dict"""
     segs = []  # (col, ri, state)
+    seq = []   # nhu segs nhung giu ca ranh gioi doan/o (br) de ghep chu dung
     flags_pre = []
     for cells in rows:
         for gcol, tc, vcont in cells:
             if vcont: continue
             col = colmap.get(gcol, 'disp')
             for ri in cell_runs(tc):
-                if ri.get('br'): continue
+                if ri.get('br'): seq.append((col, ri, None)); continue
                 st, flag = classify_run(ri)
                 if flag == 'nodate' and 'Track Changes không có ngày – cần xác minh' not in flags_pre: flags_pre.append('Track Changes không có ngày – cần xác minh')
-                if st: segs.append((col, ri, st))
+                if st: segs.append((col, ri, st)); seq.append((col, ri, st))
     def chars(pred):
         return sum(len(re.sub(r'\s', '', ri['t'])) for c, ri, st in segs if pred(c, ri, st))
-    stt_old = ''.join(ri['t'] for c, ri, st in segs if c == 'stt' and st != 'new').strip()
-    stt_new = ''.join(ri['t'] for c, ri, st in segs if c == 'stt' and st != 'gone').strip()
+    def text(pred):
+        # run la manh tuy y cua Word ("R"+"ead"): ghep KHONG chen dau cach; chi doan/o moi la ranh gioi
+        out = [' ' if ri.get('br') else ri['t'] for c, ri, st in seq if ri.get('br') or pred(c, ri, st)]
+        return re.sub(r'\s+', ' ', ''.join(out)).strip()
+    content = lambda ri: bool(ri['t'].strip()) or ri['img']
+    stt_old = text(lambda c, ri, st: c == 'stt' and st != 'new')
+    stt_new = text(lambda c, ri, st: c == 'stt' and st != 'gone')
     stt_live = re.sub(r'\D', ' ', re.sub(r'\(.*?\)', '', stt_new)).split()
-    stt_struck = re.sub(r'\(.*?\)', '', ''.join(ri['t'] for c, ri, st in segs if c == 'stt' and st == 'gone')).strip()
+    stt_struck = re.sub(r'\(.*?\)', '', text(lambda c, ri, st: c == 'stt' and st == 'gone')).strip()
     body = lambda c: c != 'stt'
     live = chars(lambda c, ri, st: body(c) and st != 'gone')
     gone = chars(lambda c, ri, st: body(c) and st == 'gone')
     notes, flags = [], list(flags_pre)
     res = dict(comp=comp, stt=stt_new or stt_old, group=None, notes=notes, flags=flags,
-               act=' '.join(ri['t'] for c, ri, st in segs if c == 'act' and st != 'gone').strip()[:60], nrows=len(rows),
-               body=re.sub(r'\W+', '', norm(''.join(ri['t'] for c, ri, st in segs if c not in ('stt',) and st != 'gone'))))
+               act=text(lambda c, ri, st: c == 'act' and st != 'gone')[:60], nrows=len(rows),
+               # noi dung de so trung CB/NC: khong tinh lenh (lenh giong nhau khong co nghia cau giong nhau)
+               body=re.sub(r'\W+', '', norm(text(lambda c, ri, st: c not in ('stt', 'act') and st != 'gone'))))
     if not segs:
         return None
     # cau bo: khong con noi dung (hoac STT bi gach va toan bo noi dung gach)
+    is_img = lambda c, ri: ri['img'] or is_media(ri, c) == 'img'   # hinh that hoac mo ta hinh (cot hinh / to xanh la)
     img_live = sum(1 for c, ri, st in segs if body(c) and ri['img'] and st != 'gone')
-    if live == 0 and img_live == 0 and (gone or stt_struck):
+    img_gone = any(body(c) and ri['img'] and st == 'gone' for c, ri, st in segs)
+    if live == 0 and img_live == 0 and (gone or stt_struck or img_gone):
         res.update(group='BỎ', stt=stt_old); return res
     if stt_struck and not stt_live:
         flags.append('STT bị gạch nhưng nội dung còn – cần xác minh câu bỏ hay giữ')
-    newsegs = [(c, ri) for c, ri, st in segs if st == 'new' and body(c) and ri['t'].strip() or (st == 'new' and ri['img'])]
-    gonesegs = [(c, ri) for c, ri, st in segs if st == 'gone' and body(c)]
+    newsegs = [(c, ri) for c, ri, st in segs if st == 'new' and body(c) and content(ri)]
+    gonesegs = [(c, ri) for c, ri, st in segs if st == 'gone' and body(c) and content(ri)]   # doi xung voi newsegs
     ch_text = any(is_media(ri, c) is None for c, ri in newsegs + gonesegs)
     ch_media = any(is_media(ri, c) for c, ri in newsegs + gonesegs)
-    stt_changed = bool(stt_struck and stt_live) or (any(c == 'stt' and st == 'new' for c, ri, st in segs) and stt_old)
+    stt_changed = bool(stt_struck and stt_live) or bool(any(c == 'stt' and st == 'new' and ri['t'].strip() for c, ri, st in segs) and stt_old)
     colors = {ri['color'] for c, ri, st in segs if st == 'new' and ri['color']}
     if colors & BTV: notes.append('BTV tự sửa')
     if any(ri['ins'] and st == 'new' and ri['color'] not in EDIT for c, ri, st in segs): notes.append('Track Changes')
     if not (newsegs or gonesegs or stt_changed):
         res.update(group='KHÔNG SỬA'); return res
     # --- MOI ---
-    A = chars(lambda c, ri, st: body(c) and st == 'new' and ri['color'] in EDIT)
+    A = chars(lambda c, ri, st: body(c) and st == 'new')   # moi = to mau HOAC Track Changes trong han (cung dinh nghia voi newsegs)
     B = live
     audio_kept = chars(lambda c, ri, st: c == 'audio' and st != 'old') == 0 and chars(lambda c, ri, st: c == 'audio' and st == 'old') > 0
     if audio_kept:
@@ -213,15 +282,15 @@ def analyze_question(rows, comp, colmap):
         if ratio >= 0.999 and not gone: notes.append('Chưa đối chiếu file gốc')
         return res
     # --- THAY DANG ---
-    act_old = ' '.join(ri['t'] for c, ri, st in segs if c == 'act' and st != 'new')
-    act_new = ' '.join(ri['t'] for c, ri, st in segs if c == 'act' and st != 'gone')
+    act_old = text(lambda c, ri, st: c == 'act' and st != 'new')
+    act_new = text(lambda c, ri, st: c == 'act' and st != 'gone')
     act_changed = any(c == 'act' for c, ri in newsegs + gonesegs)
     vo, vn = tags(act_old, VERBS), tags(act_new, VERBS)
     mo, mn = tags(act_old, MODES), tags(act_new, MODES)
     au_old = chars(lambda c, ri, st: c == 'audio' and st != 'new')
     au_new = chars(lambda c, ri, st: c == 'audio' and st != 'gone')
-    img_old = sum(ri['nimg'] for c, ri, st in segs if ri['img'] and st != 'new')
-    img_new = sum(ri['nimg'] for c, ri, st in segs if ri['img'] and st != 'gone')
+    img_old = any(is_img(c, ri) and st != 'new' for c, ri, st in segs if body(c))
+    img_new = any(is_img(c, ri) and st != 'gone' for c, ri, st in segs if body(c))
     td = []
     if act_changed and vo and vn and not (vo & vn):
         td.append(f'Thao tác: {act_old.strip()} → {act_new.strip()}')
@@ -265,6 +334,15 @@ def unwrap(root):
     changed = True
     while changed:
         changed = False
+        for ac in list(root.iter('{%s}AlternateContent' % MC)):
+            # Word luu 2 ban cua cung doi tuong (Choice + Fallback): chi giu 1 ban, tranh dem doi chu/hinh
+            par = ac.getparent()
+            if par is None: continue
+            src = ac.find('{%s}Choice' % MC)
+            if src is None: src = ac.find('{%s}Fallback' % MC)
+            i = par.index(ac)
+            for k in reversed(list(src) if src is not None else []): par.insert(i, k)
+            par.remove(ac); changed = True
         for tag in ('sdt', 'customXml', 'smartTag'):
             for el in list(root.iter(q(tag))):
                 par = el.getparent()
@@ -280,7 +358,10 @@ def analyze(path):
     with zipfile.ZipFile(path) as z:
         doc = z.read('word/document.xml')
         com = z.read('word/comments.xml') if 'word/comments.xml' in z.namelist() else None
+        sty = z.read('word/styles.xml') if 'word/styles.xml' in z.namelist() else None
+    load_styles(sty)
     root = unwrap(parse_xml(doc, 'word/document.xml'))
+    tnotes = []   # ghi chu cap bang: dong/bang bi bo qua (khong duoc im lang)
     body = root.find(q('body'))
     out, tables = [], []
     st = dict(comp=None, sub='')
@@ -290,12 +371,14 @@ def analyze(path):
             if el.tag == q('p'):
                 t = norm(para_text(el))
                 if not t or not para_live(el): continue
+                is_comp = False
                 for rx, name in COMP_RULES:
                     if re.search(rx, t) and len(t) < 120:
-                        comp, sub = name, ''; break
+                        comp, sub, is_comp = name, '', True; break
                 hd = re.match(r'^\W*(\d+(\.\d+)*\.?\s*)?(bộ\b|cb\b|nc\b|nâng cao|cơ bản)', t)  # chi tieu de, bo dong "Lay cau CB..."
-                if hd and re.search(r'nâng cao|\bnc\b', t[:40]): sub = 'NC'
-                elif hd and re.search(r'cơ bản|\bcb\b', t[:40]): sub = 'CB'
+                if hd or is_comp:   # muc do co the nam ngay tren dong tieu de hop phan ("Quiz – Nâng cao")
+                    m = re.search(r'nâng cao|\bnc\b|cơ bản|\bcb\b', t[:40])
+                    if m: sub = 'NC' if m.group(0) in ('nâng cao', 'nc') else 'CB'
             elif el.tag == q('tbl'):
                 if el.find('.//' + q('tc') + '//' + q('tbl')) is not None and not has_header(el):
                     st['comp'], st['sub'] = comp, sub
@@ -304,10 +387,10 @@ def analyze(path):
                     comp, sub = st['comp'], st['sub']
                     continue
                 trs = [tr for tr in el.iter(q('tr')) if tr.getparent() is el or tr.getparent().getparent() is el]
-                colmap, expect, qrows, qs = None, None, [], []
+                colmap, expect, qrows, qs, pre = None, None, [], [], []
                 first = row_cells(trs[0]) if trs else []
                 ft = norm(''.join(x.text or '' for x in first[0][1].iter(q('t')))) if first else ''
-                if tables and tables[-1].get('colmap') and re.fullmatch(r'\d+(\s+\d+)?(\s*\(.*\))?', ft) and tables[-1]['comp'].startswith(comp or '?'):
+                if tables and tables[-1].get('colmap') and STT_START.match(ft) and tables[-1]['comp'].startswith(comp or '?'):
                     colmap = tables[-1]['colmap']; cont = tables[-1]
                 else: cont = None
                 for tr in trs:
@@ -333,14 +416,20 @@ def analyze(path):
                         continue
                     stt_cell = [tc for g, tc, v in cells if colmap.get(g) == 'stt' and not v]
                     stt_txt = ''.join(x.text or '' for tc in stt_cell for x in tc.iter(q('t'), q('delText'))).strip()
-                    if stt_txt and re.search(r'\d', stt_txt) and len(stt_txt) < 12 or not qrows:
+                    if STT_START.match(norm(stt_txt)):      # cau moi = o STT bat dau bang so (ke ca co ghi chu dai)
                         if qrows: qs.append(qrows)
                         qrows = [cells]
-                    else:
+                    elif qrows:
                         qrows.append(cells)
+                    else:
+                        pre.append(cells)                    # dong truoc cau 1 (vi du/huong dan): khong phai cau
                 if qrows: qs.append(qrows)
-                if colmap is None: continue
                 c = (comp or '?') + (f' {sub}' if sub and comp in ('Quiz', "Let's read/listen") else '')
+                if colmap is None:
+                    nnum = sum(1 for tr in trs if (rc := row_cells(tr)) and STT_START.match(norm(''.join(x.text or '' for x in rc[0][1].iter(q('t'))))))
+                    if nnum: tnotes.append(f'{c}: bảng có {nnum} dòng đánh số nhưng không nhận diện được cột (STT/câu hỏi) – bỏ qua, cần xác minh')
+                    continue
+                if pre: tnotes.append(f'{c}: {len(pre)} dòng trước câu đầu tiên (không có STT) không tính – cần xác minh')
                 n = 0
                 for rows in qs:
                     r = analyze_question(rows, c, colmap)
@@ -367,7 +456,7 @@ def analyze(path):
     late_ins = [i for i in root.iter(q('ins'), q('moveTo')) if when(i.get(q('date'))) == 'late']
     late = sorted({(i.get(q('date')) or '')[:10] for i in late_ins})
     late_txt = ''.join(x.text or '' for i in late_ins for x in i.iter(q('t')))
-    fnotes = []
+    fnotes = list(tnotes)
     if late: fnotes.append(f'Track Changes sau thời hạn ({", ".join(late)}), không tính: ' + late_txt[:80])
     if com is not None:
         cr = parse_xml(com, 'word/comments.xml')
