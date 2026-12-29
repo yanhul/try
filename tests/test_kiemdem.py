@@ -3,8 +3,6 @@
 Synthetic DOCX only; no Drive access. Each test pins one bug class found in the audit.
 """
 import ast
-import json
-import os
 import subprocess
 import sys
 import zipfile
@@ -12,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
-lxml = pytest.importorskip("lxml")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kiemdem_fixtures import need  # noqa: E402
+
+lxml = need("lxml")
 from lxml import etree  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,10 +63,12 @@ def ri(ins=None, dl=None, strike=False, color=None):
 
 def test_deadline_is_end_of_15_september_vietnam_time():
     # DECIDED-BY-AGENT (owner may override): Quy dinh v05 deadline read as Asia/Ho_Chi_Minh
-    assert kd.DEADLINE_TS.isoformat() == "2026-09-15T16:59:59+00:00"
+    # DECIDED-BY-AGENT, tightened by the Dot review: "end of 15/09 VN" = exclusive cutoff 16/09 00:00 +07:00
+    assert kd.CUTOFF_TS.isoformat() == "2026-09-15T17:00:00+00:00"
 
 
 @pytest.mark.parametrize("date", [
+    "2026-09-15T23:59:59.900+07:00",  # moved from the 'late' list: the whole of 15/09 VN is inside (exclusive cutoff)
     "2026-09-15T23:00:00+07:00",
     "2026-09-15T16:00:00Z",           # = 23:00 VN, inside
     "2026-09-15T23:59:58.900+07:00",  # fractional seconds, still inside
@@ -75,7 +78,7 @@ def test_insert_dates_inside_deadline_are_counted(date):
     assert kd.classify_run(ri(ins=date))[0] == "new"
 
 
-@pytest.mark.parametrize("date", ["2026-09-15T23:59:59.900+07:00", "2026-09-15T17:00:00Z", "2026-09-16T01:00:00+07:00"])
+@pytest.mark.parametrize("date", ["2026-09-16T00:00:00+07:00", "2026-09-15T17:00:00Z", "2026-09-16T01:00:00+07:00"])
 def test_insert_dates_after_deadline_are_excluded(date):
     assert kd.classify_run(ri(ins=date)) == (None, "ins_late")
 
@@ -157,23 +160,23 @@ def test_grid_values_without_val_do_not_crash():
 
 # ---------- xl.py ----------
 
-pytest.importorskip("openpyxl")
+need("openpyxl")
 
 
-def _res_row(path, name, stt="1", group="SỬA Text", note=None):
-    q = {"comp": "Test", "stt": stt, "group": group, "notes": [note] if note else [], "flags": [], "qid": f"U1 L1|Test|{stt}|1"}
-    return {"path": path, "name": name, "questions": [q], "tables": [], "file_notes": []}
+sys.path.insert(0, str(ROOT / "tests"))
+from kiemdem_fixtures import make_run, rewrite_run  # noqa: E402
 
 
-def _run_xl(tmp_path, res, optimize=False):
-    (tmp_path / "g4_res.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
-    cmd = [sys.executable] + (["-O"] if optimize else []) + [str(ROOT / "xl.py"), str(tmp_path / "out.xlsx")]
-    return subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+def _xl(run_dir, out, optimize=False):
+    cmd = [sys.executable] + (["-O"] if optimize else []) + [str(ROOT / "xl.py"), str(run_dir), str(out)]
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
 
 
 def test_xl_text_starting_with_equals_is_not_a_formula(tmp_path):
     from openpyxl import load_workbook
-    p = _run_xl(tmp_path, [_res_row("/LỚP 4/HK 1/x/G4 U1 L1.docx", "G4 U1 L1 V1_Polish.docx", stt='=HYPERLINK("http://x","y")')])
+    run_dir = make_run(tmp_path)
+    rewrite_run(run_dir, edit_env=lambda env: env["results"][0]["questions"][0].update(stt='=HYPERLINK("http://x","y")'))
+    p = _xl(run_dir, tmp_path / "out.xlsx")
     assert p.returncode == 0, p.stderr
     ws = load_workbook(tmp_path / "out.xlsx")["Chi tiết"]
     c = ws.cell(row=2, column=6)
@@ -181,21 +184,26 @@ def test_xl_text_starting_with_equals_is_not_a_formula(tmp_path):
 
 
 def test_xl_unknown_semester_path_stops(tmp_path):
-    p = _run_xl(tmp_path, [_res_row("/LỚP 4/HKI/x/G4 U1 L1.docx", "G4 U1 L1 V1_Polish.docx")])
+    run_dir = make_run(tmp_path)
+    def hk_i(man):
+        man[0]["path"] = man[0]["path"].replace("HK 1", "HKI")
+    rewrite_run(run_dir, edit_manifest=hk_i)
+    p = _xl(run_dir, tmp_path / "out.xlsx")
     assert p.returncode != 0 and "HK" in p.stderr
     assert not (tmp_path / "out.xlsx").exists()
 
 
 def test_xl_invariants_hold_under_python_O(tmp_path):
-    row = _res_row("/LỚP 4/HK 1/x/G4 U1 L1.docx", "G4 U1 L1 V1_Polish.docx")
-    p = _run_xl(tmp_path, [row, json.loads(json.dumps(row))], optimize=True)   # duplicate question id
+    run_dir = make_run(tmp_path)
+    rewrite_run(run_dir, edit_env=lambda env: env["results"][1]["questions"][0].update(qid=env["results"][0]["questions"][0]["qid"]))
+    p = _xl(run_dir, tmp_path / "out.xlsx", optimize=True)   # duplicate question id
     assert p.returncode != 0 and "ID" in p.stderr
     assert not (tmp_path / "out.xlsx").exists()
 
 
 # ---------- whole bug classes, checked statically on the scripts ----------
 
-SCRIPTS = ["kd.py", "dl.py", "xl.py", "run.py", "gd.py"]
+SCRIPTS = ["kd.py", "kd_zip.py", "kd_manifest.py", "dl.py", "xl.py", "run.py", "gd.py"]
 
 
 def _calls(name):

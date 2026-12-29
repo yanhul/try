@@ -1,8 +1,9 @@
 """Kiem dem khoi luong chinh sua GlobalSpeak 4 theo Quy dinh v05.
 Usage: python3 -I kd.py <docx>... -> in JSON ket qua tung cau (stdout)"""
-import sys, os, re, json, zipfile, unicodedata
+import sys, re, json, unicodedata
 from datetime import datetime, timezone
 from lxml import etree
+import kd_zip
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
@@ -12,20 +13,9 @@ DEFAULT_PSTYLE = [None]
 EXPERT = {'9900ff', 'ff00ff'}
 BTV = {'0000ff'}
 EDIT = EXPERT | BTV
-# DECIDED-BY-AGENT (chu so huu co the doi): han 15/9 tinh theo gio Viet Nam (UTC+7), het ngay 15/9.
-# Truoc day '2026-09-15T23:59:59Z' (UTC) = 06:59 sang 16/9 gio VN -> sua luc 00:00-06:59 ngay 16/9 bi tinh trong han.
-DEADLINE = '2026-09-15T23:59:59+07:00'
-# Gioi han dung luong XML giai nen (chong zip bomb). KHONG co mac dinh: chi ap khi dat bien moi truong
-# KD_MAX_XML_BYTES (gia tri de xuat trong REPORT.md, PROPOSED). Khong dat = khong gioi han nhu cu.
-MAX_XML_BYTES = int(os.environ['KD_MAX_XML_BYTES']) if os.environ.get('KD_MAX_XML_BYTES') else None
-
-def read_part(z, name):
-    if MAX_XML_BYTES is None: return z.read(name)
-    if z.getinfo(name).file_size > MAX_XML_BYTES:
-        raise ValueError(f'{name}: {z.getinfo(name).file_size} byte > KD_MAX_XML_BYTES={MAX_XML_BYTES}')
-    with z.open(name) as f: data = f.read(MAX_XML_BYTES + 1)   # khong tin file_size khai bao trong zip
-    if len(data) > MAX_XML_BYTES: raise ValueError(f'{name}: vuot KD_MAX_XML_BYTES={MAX_XML_BYTES}')
-    return data
+# DECIDED-BY-AGENT (chu so huu co the doi): han = HET NGAY 15/9 gio Viet Nam.
+# Moc cat EXCLUSIVE: sau han <=> thoi diem >= 2026-09-16T00:00:00+07:00 (vd. 23:59:59.900 ngay 15/9 VN van trong han).
+CUTOFF = '2026-09-16T00:00:00+07:00'
 
 # DOCX lay tu Drive la du lieu khong tin cay: khong nap DTD/entity, khong mang (chong XXE / billion laughs)
 PARSER = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
@@ -44,14 +34,14 @@ def _ts(s):
     if d.tzinfo is None: return None   # khong ro mui gio -> khong so sanh duoc voi han
     return d.astimezone(timezone.utc)
 
-DEADLINE_TS = _ts(DEADLINE)
+CUTOFF_TS = _ts(CUTOFF)
 
 def when(s):
     """None -> 'none' (khong co track change); '' / khong hop le -> 'nodate'; 'in' | 'late' so voi han"""
     if s is None: return 'none'
     d = _ts(s)
     if d is None: return 'nodate'
-    return 'late' if d > DEADLINE_TS else 'in'
+    return 'late' if d >= CUTOFF_TS else 'in'
 
 def norm(s):
     s = unicodedata.normalize('NFC', s).lower().replace('’', "'").replace('‘', "'")
@@ -130,22 +120,59 @@ def run_info(r):
         return None                     # chu an: khong phai noi dung hien thi
     color, strike, hl = eff.get('color'), eff.get('strike'), eff.get('hl')
     ins = dl = None
-    p = r.getparent()
-    while p is not None and p.tag != q('tc'):
-        if p.tag in (q('ins'), q('moveTo')) and ins is None: ins = p.get(q('date'), '')
-        if p.tag in (q('del'), q('moveFrom')) and dl is None: dl = p.get(q('date'), '')
-        if p.tag == q('hyperlink') and color in BTV: color = None  # xanh hyperlink khong tinh
+    row_ins, row_dl = [], []
+    p, in_cell = r.getparent(), False
+    while p is not None:
+        if p.tag == q('tc'): in_cell = True
+        if not in_cell:
+            if p.tag in (q('ins'), q('moveTo')) and ins is None: ins = p.get(q('date'), '')
+            if p.tag in (q('del'), q('moveFrom')) and dl is None: dl = p.get(q('date'), '')
+            if p.tag == q('hyperlink') and color in BTV: color = None  # xanh hyperlink khong tinh
+        if p.tag == q('tr'):          # chen/xoa CA HANG nam o w:trPr, khong phai ancestor cua run
+            ri_, rd_ = row_rev(p)
+            if ri_ is not None: row_ins.append(ri_)
+            if rd_ is not None: row_dl.append(rd_)
         p = p.getparent()
     if color == '0563c1': color = None
-    return dict(t=t, color=color, strike=bool(strike), hl=hl, img=img, nimg=nimg, ins=ins, dl=dl)
+    return dict(t=t, color=color, strike=bool(strike), hl=hl, img=img, nimg=nimg, ins=ins, dl=dl,
+                row_ins=row_ins, row_dl=row_dl)
+
+def row_rev(tr):
+    """(ngay chen hang, ngay xoa hang) tu w:trPr truc tiep; None = khong co; '' = co nhung khong ngay"""
+    pr = tr.find(q('trPr'))
+    if pr is None: return None, None
+    i, d = pr.find(q('ins')), pr.find(q('del'))
+    return (i.get(q('date'), '') if i is not None else None), (d.get(q('date'), '') if d is not None else None)
+
+def row_state(tr):
+    """trang thai HANG tai thoi han (tinh ca hang cha neu bang long): 'absent' (chen sau han),
+    'deleted' (xoa truoc han / xoa khong ngay), 'present'"""
+    ins, dels = [], []
+    a = tr
+    while a is not None:
+        if a.tag == q('tr'):
+            i, d = row_rev(a)
+            ins.append(when(i)); dels.append(when(d))
+        a = a.getparent()
+    if 'late' in ins: return 'absent'
+    if 'in' in dels or 'nodate' in dels: return 'deleted'
+    return 'present'
 
 def classify_run(ri):
     """Trang thai cua run TAI THOI HAN -> ('new'|'old'|'gone'|None, flag).
     None = chua ton tai tai thoi han (chen sau han)."""
-    wi, wd = when(ri['ins']), when(ri['dl'])
+    ris = [when(x) for x in ri.get('row_ins', ())]
+    rds = [when(x) for x in ri.get('row_dl', ())]
+    run_i, run_d = when(ri['ins']), when(ri['dl'])
+    allins, alldel = [run_i] + ris, [run_d] + rds
+    # ton tai tai han: moi lop chen (run + cac hang) phai truoc han; da xoa: bat ky lop xoa nao truoc han
+    wi = 'late' if 'late' in allins else 'nodate' if 'nodate' in allins else 'in' if 'in' in allins else 'none'
+    wd = 'in' if 'in' in alldel else 'nodate' if 'nodate' in alldel else 'late' if 'late' in alldel else 'none'
+    # mau thuan: run chen truoc han trong hang chen sau han, hoac run xoa sau han trong hang da xoa truoc han
+    conflict = ('late' in ris and run_i == 'in') or ('in' in rds and run_d == 'late')
     if wi == 'late':
-        return None, 'ins_late'           # them sau thoi han: coi nhu khong co
-    flag = 'nodate' if 'nodate' in (wi, wd) else None
+        return None, ('conflict' if conflict else 'ins_late')   # them sau thoi han: coi nhu khong co
+    flag = 'conflict' if conflict else 'nodate' if 'nodate' in (wi, wd) else None
     if wd in ('in', 'nodate'):
         return 'gone', flag               # da xoa truoc han (khong ngay: coi nhu trong han + can xac minh)
     if wd == 'late' and not flag: flag = 'del_late'   # xoa sau han: tai thoi han van con
@@ -168,6 +195,14 @@ HEAD_KEYS = [('stt', r'^(\d+\s*)?(câu|stt)$|^(\d+\s*)?(câu|stt)\b(?! hỏi)'),
              ('img', r'^(tranh|hình|ảnh)'), ('word', r'^(từ|chữ|đáp án|câu|lời)')]
 
 STT_START = re.compile(r'^\W*(?:câu|stt)?\s*\d+')
+
+def cell_text(tc, states=('old', 'new')):
+    """chu cua o theo trang thai TAI THOI HAN (mac dinh: chu nhin thay tai han). Khong dung XML tho."""
+    out = []
+    for ri in cell_runs(tc):
+        if ri.get('br'): out.append(' ')
+        elif classify_run(ri)[0] in states: out.append(ri['t'])
+    return re.sub(r'\s+', ' ', ''.join(out)).strip()
 
 def para_text(p):
     """chu cua doan CON HIEN TAI THOI HAN (bo chu xoa/gach trong han, chu chen sau han)"""
@@ -238,6 +273,7 @@ def analyze_question(rows, comp, colmap):
                 if ri.get('br'): seq.append((col, ri, None)); continue
                 st, flag = classify_run(ri)
                 if flag == 'nodate' and 'Track Changes không có ngày – cần xác minh' not in flags_pre: flags_pre.append('Track Changes không có ngày – cần xác minh')
+                if flag == 'conflict' and 'Track Changes hàng/chữ mâu thuẫn – cần xác minh' not in flags_pre: flags_pre.append('Track Changes hàng/chữ mâu thuẫn – cần xác minh')
                 if st: segs.append((col, ri, st)); seq.append((col, ri, st))
     def chars(pred):
         return sum(len(re.sub(r'\s', '', ri['t'])) for c, ri, st in segs if pred(c, ri, st))
@@ -332,14 +368,16 @@ def analyze_question(rows, comp, colmap):
     return res
 
 def has_header(tbl):
-    for tr in tbl.findall(q('tr'))[:4]:
+    rows = [tr for tr in tbl.findall(q('tr')) if row_state(tr) == 'present'][:4]   # hang khong ton tai khong lam header
+    for tr in rows:
         ks = set()
-        for tc in tr.findall(q('tc')):
-            ht = norm(''.join(x.text or '' for p in tc.findall(q('p')) for x in p.iter(q('t'))))
+        tcs = tr.findall(q('tc'))
+        for tc in tcs:
+            ht = norm(cell_text(tc))
             for k, rx in HEAD_KEYS:
                 if re.search(rx, ht): ks.add(k); break
         if 'stt' in ks and ks & {'disp', 'act', 'img', 'word'}: return True
-        if ('disp' in ks or 'audio' in ks) and tr.findall(q('tc')) and not ''.join(x.text or '' for x in tr.findall(q('tc'))[0].iter(q('t'))).strip(): return True
+        if ('disp' in ks or 'audio' in ks) and tcs and not cell_text(tcs[0]): return True
     return False
 
 def unwrap(root):
@@ -367,11 +405,22 @@ def unwrap(root):
                 par.remove(el); changed = True
     return root
 
-def analyze(path):
-    with zipfile.ZipFile(path) as z:
-        doc = read_part(z, 'word/document.xml')
-        com = read_part(z, 'word/comments.xml') if 'word/comments.xml' in z.namelist() else None
-        sty = read_part(z, 'word/styles.xml') if 'word/styles.xml' in z.namelist() else None
+def read_bounded(path, lim=None):
+    """doc file DOCX MOT lan, co gioi han kich thuoc (khong doc nguyen file khong gioi han)"""
+    lim = lim or kd_zip.limits()
+    with open(path, 'rb') as fh:
+        data = fh.read(lim['docx'] + 1)
+    if len(data) > lim['docx']: raise kd_zip.DocxError(f'{path}: > giới hạn docx {lim["docx"]}')
+    return data
+
+def analyze(src):
+    """src: duong dan hoac bytes (snapshot da xac minh hash). Giai nen dung 1 lan qua kd_zip."""
+    data = src if isinstance(src, (bytes, bytearray)) else read_bounded(src)
+    path = src if isinstance(src, str) else '<bytes>'
+    parts = kd_zip.read_docx(bytes(data))
+    doc = parts['word/document.xml']
+    com = parts.get('word/comments.xml')
+    sty = parts.get('word/styles.xml')
     load_styles(sty)
     root = unwrap(parse_xml(doc, 'word/document.xml'))
     tnotes = []   # ghi chu cap bang: dong/bang bi bo qua (khong duoc im lang)
@@ -396,29 +445,34 @@ def analyze(path):
                 if el.find('.//' + q('tc') + '//' + q('tbl')) is not None and not has_header(el):
                     st['comp'], st['sub'] = comp, sub
                     for tr in el.findall(q('tr')):
+                        if row_state(tr) == 'absent': continue          # hang chen sau han: khong ton tai
                         for tc in tr.findall(q('tc')): walk(list(tc))
                     comp, sub = st['comp'], st['sub']
                     continue
-                trs = [tr for tr in el.iter(q('tr')) if tr.getparent() is el or tr.getparent().getparent() is el]
+                trs = [tr for tr in el.iter(q('tr')) if (tr.getparent() is el or tr.getparent().getparent() is el)
+                       and row_state(tr) != 'absent']                  # loai hang chen sau han TRUOC moi buoc
                 colmap, expect, qrows, qs, pre = None, None, [], [], []
                 vm = {}   # gridcol -> o goc (vMerge restart) gan nhat cua cot
-                first = row_cells(trs[0]) if trs else []
-                ft = norm(''.join(x.text or '' for x in first[0][1].iter(q('t')))) if first else ''
+                present = [tr for tr in trs if row_state(tr) == 'present']
+                first = row_cells(present[0]) if present else []
+                ft = norm(cell_text(first[0][1])) if first else ''     # chu thay tai han, khong phai XML tho
                 if tables and tables[-1].get('colmap') and STT_START.match(ft) and tables[-1]['comp'].startswith(comp or '?'):
                     colmap = tables[-1]['colmap']; cont = tables[-1]
                 else: cont = None
                 for tr in trs:
                     cells = row_cells(tr)
+                    rstate = row_state(tr)
                     if colmap is None:
+                        if rstate != 'present': continue                # hang da xoa/khong ton tai khong lam header
                         m = {}
                         for gcol, tc, _ in cells:
-                            ht = norm(''.join(x.text or '' for x in tc.iter(q('t'))))
+                            ht = norm(cell_text(tc))
                             for k, rx in HEAD_KEYS:
                                 if re.search(rx, ht) and k not in m.values(): m[gcol] = k; break
                             mm = re.match(r'(\d+)\s*câu', ht)
                             if mm: expect = int(mm.group(1))
                         if 'stt' not in m.values() and ('disp' in m.values() or 'audio' in m.values()) and len(cells) >= 2:
-                            empt = [g for g, tc, _ in cells if g not in m and not ''.join(x.text or '' for x in tc.iter(q('t'))).strip()]
+                            empt = [g for g, tc, _ in cells if g not in m and not cell_text(tc)]
                             if empt and empt[0] == cells[0][0]:
                                 m[empt[0]] = 'stt'
                                 if len(empt) > 1 and empt[1] == cells[1][0]: m[empt[1]] = 'act'
@@ -429,14 +483,18 @@ def analyze(path):
                     if not any(classify_run(ri)[0] for _, tc, v in cells for ri in cell_runs(tc) if not ri.get('br')):
                         continue
                     stt_cell = [tc for g, tc, v in cells if colmap.get(g) == 'stt' and not v]
-                    stt_txt = ''.join(x.text or '' for tc in stt_cell for x in tc.iter(q('t'), q('delText'))).strip()
-                    starts = STT_START.match(norm(stt_txt))
+                    stt_live = ' '.join(cell_text(tc) for tc in stt_cell).strip()           # STT thay tai han
+                    stt_gone = ' '.join(cell_text(tc, ('gone',)) for tc in stt_cell).strip() # STT da xoa/gach truoc han
+                    # cau moi: STT song bat dau bang so; hoac STT bi xoa het (record BO / co canh bao) – khong dung XML tho
+                    starts = STT_START.match(norm(stt_live)) or (not stt_live and STT_START.match(norm(stt_gone)))
                     if starts:
                         # DECIDED-BY-AGENT: o (vd. lenh) gop doc qua nhieu cau thuoc VE MOI cau no phu,
                         # nen sua o do tinh cho tung cau (truoc day chi cau dau tien).
                         cells = [(g, vm[g], False) if v and g in vm and colmap.get(g) != 'stt' else (g, tc, v) for g, tc, v in cells]
                     for g, tc, v in cells:
-                        if not v: vm[g] = tc
+                        if v: continue
+                        if rstate == 'present': vm[g] = tc
+                        else: vm.pop(g, None)                    # hang da xoa khong duoc lam goc vMerge
                     if starts:      # cau moi = o STT bat dau bang so (ke ca co ghi chu dai)
                         if qrows: qs.append(qrows)
                         qrows = [cells]
@@ -447,7 +505,7 @@ def analyze(path):
                 if qrows: qs.append(qrows)
                 c = (comp or '?') + (f' {sub}' if sub and comp in ('Quiz', "Let's read/listen") else '')
                 if colmap is None:
-                    nnum = sum(1 for tr in trs if (rc := row_cells(tr)) and STT_START.match(norm(''.join(x.text or '' for x in rc[0][1].iter(q('t'))))))
+                    nnum = sum(1 for tr in trs if (rc := row_cells(tr)) and STT_START.match(norm(cell_text(rc[0][1]))))
                     if nnum: tnotes.append(f'{c}: bảng có {nnum} dòng đánh số nhưng không nhận diện được cột (STT/câu hỏi) – bỏ qua, cần xác minh')
                     continue
                 if pre: tnotes.append(f'{c}: {len(pre)} dòng trước câu đầu tiên (không có STT) không tính – cần xác minh')
@@ -458,7 +516,7 @@ def analyze(path):
                         out.append(r); n += r['group'] != 'BỎ'
                 if cont:
                     cont['counted'] += n
-                    if qs: cont.setdefault('joined', []).append(''.join(x.text or '' for g, tc, v in qs[0][0] for x in tc.iter(q('t')))[:3])
+                    if qs: cont.setdefault('joined', []).append(''.join(cell_text(tc) for g, tc, v in qs[0][0])[:3])
                 else: tables.append(dict(comp=c, expect=expect, counted=n, colmap=colmap))
         st['comp'], st['sub'] = comp, sub
     walk(list(body))

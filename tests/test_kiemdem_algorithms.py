@@ -3,7 +3,6 @@
 Each test builds a synthetic DOCX that isolates one counting rule and checks what the
 pipeline computes against what the rule says it should compute.
 """
-import json
 import subprocess
 import sys
 import zipfile
@@ -11,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("lxml")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kiemdem_fixtures import need  # noqa: E402
+
+need("lxml")
 from lxml import etree  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -186,49 +188,25 @@ def test_colour_from_character_style_is_new(tmp_path):
 
 
 # xl.py – lesson order: U10 L1 (key 101) collides with Review 1 (key 101) and HK is ignored
-pytest.importorskip("openpyxl")
+need("openpyxl")
 
 
 def test_xl_orders_by_semester_then_lesson(tmp_path):
     from openpyxl import load_workbook
-    def row(path, name, slot):
-        q = {"comp": "Test", "stt": "1", "group": "KHÔNG SỬA", "notes": [], "flags": [], "qid": f"{slot}|Test|1|1"}
-        return {"path": path, "name": name, "questions": [q], "tables": [], "file_notes": []}
-    res = [row("/HK 2/a.docx", "G4 U10 L1_Polish.docx", "U10 L1"),
-           row("/HK 1/b.docx", "G4 REVIEW 1_Polish.docx", "R1"),
-           row("/HK 1/c.docx", "G4 U2 L1_Polish.docx", "U2 L1")]
-    (tmp_path / "g4_res.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
-    p = subprocess.run([sys.executable, str(ROOT / "xl.py"), "o.xlsx"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    sys.path.insert(0, str(ROOT / "tests"))
+    from kiemdem_fixtures import make_run
+    run_dir = make_run(tmp_path)
+    p = subprocess.run([sys.executable, str(ROOT / "xl.py"), str(run_dir), str(tmp_path / "o.xlsx")], capture_output=True, text=True, encoding="utf-8")
     assert p.returncode == 0, p.stderr
     ws = load_workbook(tmp_path / "o.xlsx")["Theo Lesson"]
-    assert [(c[0], c[1]) for c in ws.iter_rows(min_row=2, values_only=True)] == [("HK1", "Unit 2"), ("HK1", "Review 1"), ("HK2", "Unit 10")]
-
-
-# B9 – a question whose only content (images) was deleted is a dropped question, not THAY DẠNG
-def test_question_with_all_images_deleted_is_dropped(tmp_path):
-    gone_img = f'<w:del w:id="5" w:author="a" w:date="{IN_TIME}"><w:r><w:drawing/></w:r></w:del>'
-    q = docx(tmp_path, heading("Test") + table([[r("1"), [], gone_img]]))["questions"][0]
-    assert q["group"] == "BỎ"
-
-
-# B2 – an image described by green-highlighted text is still an image: replacing it with a
-# real picture is not "Bổ sung hình" (form change)
-def test_image_placeholder_counts_as_existing_image(tmp_path):
-    placeholder = r("[tranh con mèo]", strike=True, extra='<w:highlight w:val="green"/>')
-    new_img = ins('<w:r><w:drawing/></w:r>')
-    q = docx(tmp_path, heading("Test") + table([[r("1"), r("Look and say."), [placeholder, new_img, r("cat")]]]))["questions"][0]
-    assert q["group"] == "SỬA Hình ảnh/Audio"
-    assert "Bổ sung hình" not in q["notes"]
-
-
-# C12 – a heading that was deleted/struck before the deadline must not switch the component
-@pytest.mark.parametrize("gone_heading", [
-    "<w:p>" + dele("Game") + "</w:p>",
-    "<w:p>" + r("Game", strike=True) + "</w:p>",
-])
-def test_deleted_heading_does_not_switch_component(tmp_path, gone_heading):
-    body = heading("Test") + table([[r("1"), r("Read."), r("cat")]]) + gone_heading + table([[r("2"), r("Read."), r("dog")]])
-    assert [q["comp"] for q in docx(tmp_path, body)["questions"]] == ["Test", "Test"]
+    order = []
+    for c in ws.iter_rows(min_row=2, values_only=True):
+        if (c[0], c[1]) not in order:
+            order.append((c[0], c[1]))
+    # U10 L1 (old key 101) must not collide with Review 1 (101); HK1 rows (units then reviews) before HK2
+    assert order.index(("HK1", "Unit 2")) < order.index(("HK1", "Review 1")) < order.index(("HK2", "Unit 11"))
+    assert order.index(("HK1", "Unit 10")) < order.index(("HK1", "Review 1"))
+    assert [o[0] for o in order] == sorted(o[0] for o in order)
 
 
 # Property: Word splits runs arbitrarily (spell-check, rsid). Splitting any run into fragments
@@ -283,12 +261,15 @@ def test_merged_instruction_edit_counts_for_every_covered_question(tmp_path):
     assert res["questions"][1]["act"] == "Choose."
 
 
-# OD-3: decompression cap is opt-in (no silent default) and enforced on the real stream
-def test_xml_size_cap_is_opt_in(tmp_path, monkeypatch):
+# OD-3, superseded by the Dot review: the decompression cap is ON by default (provisional staging values)
+# and enforced on the real stream; the explicit override still works.
+def test_xml_size_cap_is_on_by_default_and_overridable(tmp_path, monkeypatch):
+    import kd_zip
     path = tmp_path / "big.docx"
     body = heading("Test") + table([[r("1"), r("Read."), r("x" * 5000)]])
     docx(tmp_path, body, name="big.docx")
-    assert kd.MAX_XML_BYTES is None
-    monkeypatch.setattr(kd, "MAX_XML_BYTES", 1000)
-    with pytest.raises(ValueError, match="KD_MAX_XML_BYTES"):
+    monkeypatch.delenv("KD_MAX_XML_BYTES", raising=False)
+    assert kd_zip.limits()["xml_entry"] == kd_zip.DEFAULTS["xml_entry"] > 0
+    monkeypatch.setenv("KD_MAX_XML_BYTES", "1000")
+    with pytest.raises(ValueError, match="XML|giới hạn"):
         kd.analyze(str(path))

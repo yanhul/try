@@ -1,19 +1,46 @@
-import json,re,collections
+"""Kiem dem -> Excel. Chi doc MOT run da hoan tat va da xac minh.
+
+Usage: python xl.py RUN_DIR [OUT.xlsx]   (mac dinh RUN_DIR/KiemDem_GS4.xlsx)
+Tu choi neu: thieu/FAILED, schema/status/run_id sai, manifest khong khop digest, ket qua khong dung
+64 slot/id/sha256 cua manifest, phan loai la, qid trung. Ghi file tam roi os.replace.
+"""
+import json,os,sys,collections,tempfile
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+import kd_manifest as km
 from openpyxl import Workbook
 from openpyxl.styles import Font,PatternFill,Alignment
 from openpyxl.utils import get_column_letter
-with open('g4_res.json',encoding='utf-8') as fh: res=json.load(fh)
 SUA=['SỬA Text','SỬA Hình ảnh/Audio','SỬA Text + Hình ảnh/Audio','MỚI','THAY DẠNG']
-def meta(r):
-    n=r['name']; hks=[h for h in ('1','2') if f'/HK {h}/' in r['path']]
-    if len(hks)!=1: raise SystemExit(f'DUNG – khong xac dinh duoc HK tu duong dan: {r["path"]}')
-    hk='HK'+hks[0]
-    m=re.search(r'review\s*(\d)',n,re.I)
-    if m: return hk,f'Review {m.group(1)}','',(hk,1,int(m.group(1)),0)   # khoa sap xep: HK, unit truoc review
-    mu=re.search(r'U\s*(\d+)',n); ml=re.search(r'L\s*(\d)',n)
-    if not (mu and ml): raise SystemExit(f'DUNG – khong doc duoc Unit/Lesson tu ten file: {n}')
-    u=int(mu.group(1)); l=ml.group(1)
-    return hk,f'Unit {u}',f'L{l}',(hk,0,u,int(l))   # u*10+l cu: U10 L1 = Review 1 = 101, va bo qua HK
+VALID=set(SUA)|{'KHÔNG SỬA','BỎ','TRÙNG CB'}
+def stop(msg):
+    print('DỪNG – '+msg,file=sys.stderr); sys.exit(2)
+if len(sys.argv)<2: stop('cần RUN_DIR (python xl.py runs/<run_id> [out.xlsx])')
+RUN=os.path.abspath(sys.argv[1]); OUT=sys.argv[2] if len(sys.argv)>2 else os.path.join(RUN,'KiemDem_GS4.xlsx')
+if os.path.exists(os.path.join(RUN,'FAILED.json')): stop(f'run {os.path.basename(RUN)} đã thất bại (FAILED.json)')
+try:
+    with open(os.path.join(RUN,'result.json'),encoding='utf-8') as fh: env=json.load(fh)
+    with open(os.path.join(RUN,'manifest.json'),encoding='utf-8') as fh: man=json.load(fh)
+except (OSError,ValueError) as e: stop(f'không đọc được result/manifest của run: {e}')
+if not isinstance(env,dict) or env.get('schema')!=km.SCHEMA: stop('schema result sai')
+if env.get('status')!='complete': stop(f'status run = {env.get("status")!r}, cần complete')
+if env.get('run_id')!=os.path.basename(RUN): stop(f'run_id trong result ({env.get("run_id")}) ≠ thư mục run ({os.path.basename(RUN)})')
+try: man=km.validate(man,check_files=False)
+except km.ManifestError as e: stop('manifest của run không hợp lệ: '+str(e))
+if km.canonical_digest(man)!=env.get('manifest_digest'): stop('manifest không khớp manifest_digest của result (trộn run?)')
+res=env.get('results')
+if not isinstance(res,list) or len(res)!=64: stop(f'result có {len(res) if isinstance(res,list) else "?"} file, cần đúng 64 slot')
+by_slot={e['slot']:e for e in man}
+if sorted(r.get('slot') for r in res)!=sorted(by_slot): stop('tập slot của result ≠ 64 slot của manifest')
+for r in res:
+    e=by_slot[r['slot']]
+    if r.get('drive_id')!=e['id'] or r.get('sha256')!=e['sha256'] or r.get('name')!=e['name'] or r.get('path')!=e['path']:
+        stop(f'{r["slot"]}: id/sha256/tên/đường dẫn trong result ≠ manifest')
+bad=[(r['slot'],x.get('qid'),x.get('group')) for r in res for x in r['questions'] if x.get('group') not in VALID]
+if bad: stop(f'phân loại (group) lạ: {bad[:5]}')
+_q=[x.get('qid') for r in res for x in r['questions']]
+if None in _q or len(_q)!=len(set(_q)): stop('qid thiếu/trùng (ID câu)')
+META={s:km.slot_meta(s,km.hk_from_path(by_slot[s]['path'])) for s in by_slot}   # suy tu slot da xac minh
+def meta(r): return META[r['slot']]
 res.sort(key=lambda r:meta(r)[3])
 wb=Workbook(); H=Font(bold=True,color='FFFFFF'); F=PatternFill('solid',fgColor='4F2A84')
 def sheet(name,head,rows,w=None):
@@ -59,7 +86,7 @@ sheet('Cần xác minh',['ID câu','Unit','Lesson','Hợp phần','STT','Phân l
 sheet('Kiểm tra',['Unit','Lesson','Hợp phần','Số câu tiêu đề','Số câu đếm','Ghi chú'],chk,{6:90})
 # bat bien (khong dung assert: python -O bo qua -> van luu file sai)
 def must(ok,msg):
-    if not ok: raise SystemExit('DUNG – sai bat bien: '+msg)
+    if not ok: stop('sai bất biến: '+msg)
 c=agg[('all',)]
 must(c['sua']==sum(c[g] for g in SUA),'tong sua != tong cac loai sua')
 nk=sum(1 for r in res for q in r['questions'] if q['group']=='KHÔNG SỬA')
@@ -67,6 +94,16 @@ must(c['tong']==c['sua']+nk,'tong != sua + khong sua')
 must(sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong'],'tong theo lesson != tong')
 must(len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res),'ID cau trung')
 print(dict(zip(HEAD,vals(c),strict=True)))
-import sys; wb.save(sys.argv[1] if len(sys.argv)>1 else 'KiemDem_GS4.xlsx')   # chi luu sau khi qua het bat bien
+run=wb.create_sheet('Run',0)
+for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('code_sha',env.get('code_sha')),('cutoff',env.get('config',{}).get('cutoff')),('created_at',env.get('created_at'))]:
+    run.append([k,v])
+run['A1'].value,run['B1'].value='run_id',env['run_id']
+fd,tmp=tempfile.mkstemp(prefix='.xl.',suffix='.xlsx',dir=os.path.dirname(os.path.abspath(OUT)))
+os.close(fd)
+try:
+    wb.save(tmp); os.replace(tmp,OUT)          # chi luu sau khi qua het bat bien; khong de file do dang
+except BaseException:
+    if os.path.exists(tmp): os.unlink(tmp)
+    raise
 for k in sorted(k for k in agg if k[0]=='hk'): print(k, vals(agg[k]))
 print(len(chk))
