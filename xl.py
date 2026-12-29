@@ -36,10 +36,15 @@ A=_ap.parse_args()
 RUN=os.path.abspath(A.run_dir); OUT=A.out or os.path.join(RUN,'KiemDem_GS4.xlsx')
 if os.path.exists(os.path.join(RUN,'FAILED.json')): stop(f'run {os.path.basename(RUN)} đã thất bại (FAILED.json)')
 JSON_MAX=256*1024*1024
-def private_json(name):
-    raw=km.read_private(os.path.join(RUN,name),f'{name} của run',JSON_MAX)
-    if len(raw)>JSON_MAX: stop(f'{name} quá lớn')
-    return json.loads(raw.decode('utf-8'))
+def _run_read(parts,name,limit):
+    # neo tai thu muc run (operator chon): openat O_NOFOLLOW tung thanh phan, file doc qua FD (O_NONBLOCK, fstat truoc khi doc)
+    a=km.Anchored(RUN,parts,'thư mục run')
+    try:
+        km.check_private(a.base_stat,'thư mục run','dir')
+        for st in a.stats: km.check_private(st,'inputs/ của run','dir')
+        return a.read(name,f'{"/".join(parts+[name])} của run',limit)
+    finally: a.close()
+def private_json(name): return km.strict_json(_run_read([],name,JSON_MAX),f'{name} của run')
 try:
     km.lstat_private(RUN,'thư mục run','dir'); km.lstat_private(os.path.join(RUN,'inputs'),'inputs/ của run','dir')
     env=private_json('result.json'); man=private_json('manifest.json')
@@ -79,21 +84,23 @@ _mpath=os.path.join(RUN,km.GEN_MARKER)
 if _prov==km.LEGACY_PROV and _gens=={None}:
     if os.path.lexists(_mpath): stop('run legacy nhưng có GENERATION.json (không được nâng cấp bằng sửa metadata)')
     LINEAGE='LEGACY – không có marker generation; nguồn gốc CHƯA xác thực (không dùng làm kết quả chính thức)'
-elif (isinstance(_prov,dict) and set(_prov)==km.PROV_KEYS and _prov['schema']=='generation' and len(_gens)==1
+elif (isinstance(_prov,dict) and set(_prov)==km.PROV_KEYS and _prov['schema'] in ('generation','generation-v1') and len(_gens)==1
       and _prov['generation']==next(iter(_gens)) and isinstance(_prov['generation'],str) and km.GEN_ID.fullmatch(_prov['generation'])
       and _prov['privacy'] in (km.PRIVACY,'posix-owner-only')):
     try:
-        _raw=km.read_private(_mpath,f'{km.GEN_MARKER} của run',km.MARKER_MAX)
-        _sha=km.check_marker(_raw,_prov['generation'],man)
+        _raw=_run_read([],km.GEN_MARKER,km.MARKER_MAX)
+        _sha,_schema,_pac=km.check_marker(_raw,_prov['generation'],man)
     except km.ManifestError as e: stop('bản sao marker generation trong run không hợp lệ: '+str(e))
     if _sha!=_prov['marker_sha256']: stop('bản sao GENERATION.json trong run ≠ marker_sha256 đã ghi lúc chạy')
+    if km.PROV_SCHEMA[_schema]!=_prov['schema'] or _pac!=_prov['privacy_at_creation']:
+        stop('schema/privacy_at_creation của marker trong run ≠ manifest_provenance')
     LINEAGE=('STAGING – chỉ nhất quán cục bộ (marker + bytes ghim + phân tích lại); nguồn gốc Drive CHƯA xác thực độc lập '
              '(cần --expect-marker-sha256/--expect-manifest-digest từ operator)')
 else:
     stop(f'manifest_provenance sai/không khớp manifest của run: {_prov!r}')
 # --- (b) nguon goc: CHI tu pin ngoai do operator cap, khong bao gio tu gia tri trong run ---
 if A.expect_marker_sha256 is not None or A.expect_manifest_digest is not None:
-    if _prov['schema']!='generation': stop('run legacy không có marker: không thể đối chiếu pin nguồn gốc')
+    if _prov['schema']!='generation': stop(f'run {_prov["schema"]} (legacy hoặc generation v1 không bind version Drive): không thể đối chiếu pin nguồn gốc')
     if not (A.expect_marker_sha256 and A.expect_manifest_digest): stop('cần cả --expect-marker-sha256 và --expect-manifest-digest')
     if (A.expect_marker_sha256,A.expect_manifest_digest)!=(_prov['marker_sha256'],env['manifest_digest']):
         stop('marker/manifest của run KHÔNG khớp pin ngoài do operator cấp – từ chối')
@@ -105,7 +112,7 @@ if (env['git_revision'],env['git_dirty'])!=km.git_provenance(): stop('git revisi
 if env['config']!=json.loads(json.dumps(producer.config())): stop('config/phiên bản công cụ của run ≠ cấu hình hiện tại')
 fresh={}
 for e in producer.order(man):
-    try: data=km.snapshot(dict(e,local_abs=os.path.join(RUN,'inputs',producer.input_name(e))),private=True)
+    try: data=km.snapshot(dict(e,local_abs=os.path.join(RUN,'inputs',producer.input_name(e)),local_anchor=(RUN,['inputs'],producer.input_name(e))),private=True)
     except (OSError,km.ManifestError) as x: stop(f'inputs của run không khớp sha256/size manifest: {x}')
     try: fresh[e['slot']]=producer.build_result(e,kd_runner.analyze_isolated(data))
     except Exception as x: stop(f'phân tích lại {e["slot"]} lỗi: {x}')
@@ -170,7 +177,7 @@ must(sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong'],'tong theo le
 must(len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res),'ID cau trung')
 print(dict(zip(HEAD,vals(c),strict=True)))
 run=wb.create_sheet('Run',0)
-for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('local_integrity','đạt: inputs ghim + phân tích lại khớp result; marker copy khớp manifest' if _prov['schema']=='generation' else 'đạt: inputs ghim + phân tích lại khớp result'),('source_lineage',PROV),('generation',str(_prov['generation'])),('marker_sha256',str(_prov['marker_sha256'])),('privacy',str(_prov['privacy'] or km.PRIVACY)),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
+for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('local_integrity','đạt: inputs ghim + phân tích lại khớp result; marker copy khớp manifest' if _prov['schema']=='generation' else 'đạt: inputs ghim + phân tích lại khớp result'),('source_lineage',PROV),('generation',str(_prov['generation'])),('marker_sha256',str(_prov['marker_sha256'])),('privacy',str(_prov['privacy'] or km.PRIVACY)),('privacy_at_creation',str(_prov['privacy_at_creation'])),('drive_version_bound','có (generation v2)' if _prov['schema']=='generation' else 'KHÔNG – '+_prov['schema']+' (chỉ staging)'),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
     run.append([k,v])
 run['A1'].value,run['B1'].value='run_id',env['run_id']
 fd,tmp=tempfile.mkstemp(prefix='.xl.',suffix='.xlsx',dir=os.path.dirname(os.path.abspath(OUT)))

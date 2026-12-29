@@ -30,7 +30,7 @@ def config():
 
 
 def manifest_copy(entries):
-    return [{k: e[k] for k in km.FIELDS + km.OPTIONAL_FIELDS if k in e} for e in entries]
+    return [{k: e[k] for k in km.FIELDS + km.OPTIONAL_FIELDS + (km.VERSION_FIELD,) if k in e} for e in entries]
 
 
 def input_name(e):
@@ -103,7 +103,8 @@ def main(argv=None):
         entries, prov, marker = km.load_manifest(a.manifest, with_provenance=True)
         pinned = a.expect_marker_sha256 is not None or a.expect_manifest_digest is not None
         if (a.require_generation or pinned) and prov['schema'] != 'generation':
-            raise km.ManifestError('manifest legacy không có generation (--require-generation/--expect-*)')
+            raise km.ManifestError(f'manifest {prov["schema"]}: cần generation v2 có version Drive (--require-generation/--expect-*); '
+                                   'listing cũ -> chạy lại gd.py rồi dl.py, không tự điền version')
         if pinned and (a.expect_marker_sha256 != prov['marker_sha256'] or a.expect_manifest_digest != km.canonical_digest(entries)):
             raise km.ManifestError('marker/manifest không khớp pin ngoài do operator cấp (cần cả --expect-marker-sha256 và '
                                    '--expect-manifest-digest) – dừng trước phân tích')
@@ -113,7 +114,7 @@ def main(argv=None):
         res, errs = [], []
         for e in order(entries):
             try:
-                data = km.snapshot(e, private=prov['schema'] == 'generation')   # 1 lan, FD O_NOFOLLOW, khop size + sha256
+                data = km.snapshot(e, private=prov['schema'] != 'legacy')   # 1 lan, FD O_NOFOLLOW, khop size + sha256
                 pin_input(e, data, os.path.join(run_dir, 'inputs'))
                 res.append(build_result(e, kd_runner.analyze_isolated(data)))   # tien trinh rieng, timeout/bo nho
             except Exception as x:

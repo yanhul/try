@@ -69,7 +69,8 @@ def listing(tag="v1", mime=DOCX):
         fs.append(dict(id=fid, name=slot_name(s), path=f"/1. TIỂU HỌC/LỚP 4/{slot_hk(s)}/{slot_name(s)}", mimeType=mime,
                        modifiedTime="2026-09-10T00:00:01Z" if tag == "v1" else "2026-09-10T00:00:02Z"))
         blobs[fid] = docx_bytes(heading("Test") + tbl(HEAD, q("1", body=f"cat {i} {tag}")))
-        meta[fid] = {"id": fid, "mimeType": mime, "modifiedTime": fs[-1]["modifiedTime"],
+        fs[-1]["version"] = "100" if tag == "v1" else "101"
+        meta[fid] = {"id": fid, "mimeType": mime, "version": fs[-1]["version"], "modifiedTime": fs[-1]["modifiedTime"],
                      "md5Checksum": hashlib.md5(blobs[fid]).hexdigest(), "size": str(len(blobs[fid]))}
     return fs, blobs, meta
 
@@ -277,7 +278,8 @@ def _legacy_relabel(run_dir, marker=False):
         e["generation"] = fake
     sha = "0" * 64
     if marker:
-        raw = json.dumps({"schema": km.GEN_SCHEMA, "generation": fake, "manifest_digest": km.canonical_digest(man),
+        # v1-shaped forged marker (no Drive version), consistent with the forged manifest
+        raw = json.dumps({"schema": km.GEN_SCHEMA_V1, "generation": fake, "manifest_digest": km.canonical_digest(man),
                           "entries": [{"id": e["id"], "slot": e["slot"], "sha256": e["sha256"], "size": e["size"],
                                        "file": e["id"] + ".docx"} for e in man]}).encode()
         fd = os.open(run_dir / "GENERATION.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -285,8 +287,10 @@ def _legacy_relabel(run_dir, marker=False):
             fh.write(raw)
         sha = hashlib.sha256(raw).hexdigest()
     rewrite_run(run_dir, edit_manifest=lambda m: m.__setitem__(slice(None), man),
-                edit_env=lambda e: e.update(manifest_provenance={"schema": "generation", "generation": fake,
-                                                                 "marker_sha256": sha, "privacy": km.PRIVACY}))
+                # forger uses the current provenance shape (round 5: v1 marker <-> "generation-v1" + privacy_at_creation)
+                edit_env=lambda e: e.update(manifest_provenance={"schema": "generation-v1", "generation": fake,
+                                                                 "marker_sha256": sha, "privacy": km.PRIVACY,
+                                                                 "privacy_at_creation": None}))
     reseal(run_dir)
     return sha
 

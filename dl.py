@@ -56,7 +56,7 @@ class CappedWriter(io.RawIOBase):
         return self.buf.getvalue()
 
 
-META_FIELDS = 'id,mimeType,modifiedTime,md5Checksum,size'
+META_FIELDS = 'id,mimeType,version,modifiedTime,md5Checksum,size'
 MD5_RE = re.compile(r'[0-9a-f]{32}')
 SIZE_RE = re.compile(r'[0-9]{1,15}')
 
@@ -77,7 +77,8 @@ def _drive_size(v, name):
 
 
 def version(drive, f):
-    """Định danh phiên bản Drive của ĐÚNG file: (id, mimeType, modifiedTime, md5, size).
+    """Định danh phiên bản Drive của ĐÚNG file: (id, mimeType, version, modifiedTime, md5, size).
+    version (int64, tăng theo mọi thay đổi phía server) bắt buộc: modifiedTime có thể bị set lại nên không đủ.
     Response id phải đúng fileId, mimeType đúng danh sách. DOCX nhị phân: bắt buộc size hợp lệ, md5 nếu có phải đúng dạng.
     Google Docs gốc (GDOC): Drive không có md5/size của bytes DOCX export -> (md5, size) = (None, None), không suy ra."""
     m = drive.files().get(fileId=f['id'], fields=META_FIELDS, supportsAllDrives=True).execute()
@@ -91,12 +92,13 @@ def version(drive, f):
     mt = m.get('modifiedTime')
     if not isinstance(mt, str) or not mt:
         raise km.ManifestError(f'{name}: Drive không trả modifiedTime')
+    ver = km.norm_version(m.get('version'), f'{name}: Drive')
     if f['mimeType'] == GDOC:
-        return (f['id'], GDOC, mt, None, None)
+        return (f['id'], GDOC, ver, mt, None, None)
     md5 = m.get('md5Checksum')
     if md5 is not None and not (isinstance(md5, str) and MD5_RE.fullmatch(md5)):
         raise km.ManifestError(f'{name}: md5Checksum Drive sai dạng ({md5!r})')
-    return (f['id'], f['mimeType'], mt, md5, _drive_size(m.get('size'), name))
+    return (f['id'], f['mimeType'], ver, mt, md5, _drive_size(m.get('size'), name))
 
 
 def fetch_bytes(drive, f, cap):
@@ -123,9 +125,10 @@ def _current(manifest):
         return []
 
 
-def _cached(prev, f, md5, cap, mdir):
+def _cached(prev, f, ver, md5, cap, mdir):
     for e in prev:
-        if e['id'] == f['id'] and e['modifiedTime'] == f['modifiedTime'] and e.get('md5Checksum') == md5:
+        if (e['id'] == f['id'] and e.get(km.VERSION_FIELD) == ver and e['modifiedTime'] == f['modifiedTime']
+                and e.get('md5Checksum') == md5):          # generation v1 (khong version) KHONG bao gio trung cache
             try:
                 with open(os.path.join(mdir, e['local']), 'rb') as fh:
                     data = fh.read(cap + 1)
@@ -151,15 +154,17 @@ class _GdDrive:
 
 def _txn(drive, f, prev, cap, mdir, fetch):
     """Mot giao dich slot (chay trong tien trinh con): metadata truoc -> cache/tai -> kiem size/md5 -> metadata sau.
-    Tra (md5, size Drive | None voi GDOC, nguon, bytes)."""
+    Tra (version, md5, size Drive | None voi GDOC, nguon, bytes)."""
     before = version(drive, f)
-    _id, _mime, mt, md5, size = before
+    _id, _mime, ver, mt, md5, size = before
+    if ver != km.norm_version(f.get('version'), f'{f["name"]}: listing'):
+        raise km.ManifestError(f'{f["name"]}: Drive version {ver} ≠ listing {f.get("version")} – chạy lại gd.py')
     if mt != f['modifiedTime']:
         raise km.ManifestError(f'{f["name"]}: Drive modifiedTime {mt} ≠ danh sách {f["modifiedTime"]} – chạy lại gd.py')
     if size is not None and size > cap:
         raise kd_zip.DocxError(f'{f["name"]}: size Drive {size} > giới hạn docx {cap} – không tải')
     limit = size if size is not None else cap                # gioi han TRUOC khi ghi: khong nhan qua size Drive
-    data, source = _cached(prev, f, md5, limit, mdir), 'cache'
+    data, source = _cached(prev, f, ver, md5, limit, mdir), 'cache'
     if data is None:
         data, source = fetch(drive, f, limit), 'fetch'
     data = bytes(data)
@@ -170,8 +175,8 @@ def _txn(drive, f, prev, cap, mdir, fetch):
     if md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() != md5:
         raise km.ManifestError(f'{f["name"]}: md5 bytes tải về ≠ md5Checksum của Drive')
     if version(drive, f) != before:
-        raise km.ManifestError(f'{f["name"]}: file trên Drive đổi trong lúc tải (id/size/md5/modifiedTime) – dừng, không publish')
-    return md5, size, source, data
+        raise km.ManifestError(f'{f["name"]}: file trên Drive đổi trong lúc tải (id/version/size/md5/modifiedTime) – dừng, không publish')
+    return ver, md5, size, source, data
 
 
 def _send(conn, obj):
@@ -192,11 +197,11 @@ def _worker(conn, drive, fetch, prev, cap, mdir, tmp):
             return
         f = msg['file']
         try:
-            md5, dsize, source, data = _txn(drive, f, prev, cap, mdir, fetch)
+            ver, md5, dsize, source, data = _txn(drive, f, prev, cap, mdir, fetch)
             fd = os.open(os.path.join(tmp, '.part-' + f['id']), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
             with os.fdopen(fd, 'wb') as fh:
                 fh.write(data); fh.flush(); os.fsync(fh.fileno())
-            _send(conn, {'ok': True, 'id': f['id'], 'md5': md5, 'drive_size': dsize, 'source': source, 'size': len(data),
+            _send(conn, {'ok': True, 'id': f['id'], 'version': ver, 'md5': md5, 'drive_size': dsize, 'source': source, 'size': len(data),
                          'sha256': hashlib.sha256(data).hexdigest()})
         except BaseException as x:                       # moi loi -> bao ve cha, cha quyet dinh dung
             kind = next((k for k, c in ERRORS.items() if type(x) is c), None) or ('OSError' if isinstance(x, OSError) else None)
@@ -267,11 +272,15 @@ def build(drive, fs, out_dir='g4', manifest='g4.json', fetch=fetch_bytes, report
     for f in keep:
         if not isinstance(f.get('id'), str) or not SAFE_ID.fullmatch(f['id']):
             raise km.ManifestError(f'Drive id không hợp lệ (chống path traversal): {f.get("id")!r}')
+        km.norm_version(f.get('version'), f'{f.get("name")}: listing')      # listing cu/thieu version: dung truoc khi tai
     if not os.path.isdir(out_dir):                     # thu muc moi cua tool: 0700; thu muc co san: giu nguyen
         os.makedirs(os.path.dirname(os.path.abspath(out_dir)), exist_ok=True)
         km.private_dir(out_dir)
     gens = km.private_dir(os.path.join(out_dir, 'generations'))
     mdir = os.path.dirname(os.path.abspath(manifest))
+    rel = os.path.relpath(os.path.abspath(out_dir), mdir)
+    if os.path.isabs(rel) or rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        raise km.ManifestError('out_dir phải nằm dưới thư mục chứa manifest (neo đường dẫn khi đọc)')
     prev = _current(manifest)
     gen_id = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:12]
     tmp = km.private_dir(os.path.join(gens, '.tmp-' + uuid.uuid4().hex), new=True)
@@ -294,7 +303,7 @@ def build(drive, fs, out_dir='g4', manifest='g4.json', fetch=fetch_bytes, report
             kd_zip.read_docx(data, limits=lim)              # kiem toan bo archive 1 lan (CRC, gioi han)
             _write_private(os.path.join(tmp, f['id'] + '.docx'), data)
             entries.append(dict(id=f['id'], name=f['name'], path=f['path'], mimeType=f['mimeType'], modifiedTime=f['modifiedTime'],
-                                md5Checksum=msg['md5'], slot=km.slot_from_name(f['name']), sha256=hashlib.sha256(data).hexdigest(),
+                                version=msg['version'], md5Checksum=msg['md5'], slot=km.slot_from_name(f['name']), sha256=hashlib.sha256(data).hexdigest(),
                                 size=len(data)))
             if report is not None: report.append((f['id'], msg['source']))
         sup.close(); sup = None
@@ -304,8 +313,9 @@ def build(drive, fs, out_dir='g4', manifest='g4.json', fetch=fetch_bytes, report
             e['generation'] = gen_id
             e['local'] = os.path.relpath(os.path.abspath(os.path.join(gen_dir, e['id'] + '.docx')), mdir)
         marker = {'schema': km.GEN_SCHEMA, 'generation': gen_id, 'manifest_digest': km.canonical_digest(entries),
-                  'entries': [{'id': e['id'], 'slot': e['slot'], 'sha256': e['sha256'], 'size': e['size'], 'file': e['id'] + '.docx'}
-                              for e in entries]}
+                  'privacy_at_creation': km.PRIVACY,
+                  'entries': [{'id': e['id'], 'slot': e['slot'], 'sha256': e['sha256'], 'size': e['size'], 'file': e['id'] + '.docx',
+                               km.VERSION_FIELD: e[km.VERSION_FIELD]} for e in entries]}
         _write_private(os.path.join(tmp, km.GEN_MARKER), json.dumps(marker, ensure_ascii=False).encode('utf-8'))
         for name in os.listdir(tmp):
             os.chmod(os.path.join(tmp, name), stat.S_IRUSR)
@@ -313,7 +323,7 @@ def build(drive, fs, out_dir='g4', manifest='g4.json', fetch=fetch_bytes, report
         os.rename(tmp, gen_dir)                              # generation hoan chinh xuat hien nguyen khoi
         _fsync_dir(gens)
         km.validate([dict(e) for e in entries], mdir, check_files=True)
-        _prov, _raw = km.verify_generation(entries, mdir)    # kiem hop dong generation TRUOC khi tro con tro
+        _prov, _raw = km.verify_generation([dict(e) for e in entries], mdir)    # kiem hop dong generation TRUOC khi tro con tro
         km.atomic_write_json(manifest, entries)              # con tro: ghi cuoi cung, atomic, 0600
         _fsync_dir(mdir)
         return entries
@@ -333,8 +343,8 @@ def main(argv=None):
     ap.add_argument('--out-dir', default='g4')
     ap.add_argument('--manifest', default='g4.json')
     a = ap.parse_args(argv)
-    with open(a.files, encoding='utf-8') as fh: fs = json.load(fh)
     try:
+        fs = km.strict_json(km.read_private(a.files, f'listing {a.files}', km.MANIFEST_MAX), 'listing')
         entries = build(_GdDrive(), fs, a.out_dir, a.manifest)
     except (km.ManifestError, kd_zip.DocxError, kd_runner.RunnerError, OSError) as x:
         print('DỪNG – ' + str(x), file=sys.stderr); return 2

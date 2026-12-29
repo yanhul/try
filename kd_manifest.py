@@ -22,9 +22,14 @@ SCHEMA = 'kiemdem-result/1'
 CODE_FILES = ('kd.py', 'kd_zip.py', 'kd_manifest.py', 'kd_runner.py', 'run.py', 'xl.py')
 ENV_KEYS = frozenset({'schema', 'status', 'run_id', 'created_at', 'manifest_digest', 'manifest_provenance', 'code_sha',
                       'git_revision', 'git_dirty', 'config', 'n_files', 'results'})
-GEN_SCHEMA = 'kiemdem-generation/1'
+VERSION_FIELD = 'version'    # Drive v3 files.version: int64 tăng theo MỌI thay đổi phía server (modifiedTime có thể bị set)
+VERSION_RE = re.compile(r'[1-9][0-9]{0,18}')
+GEN_SCHEMA_V1 = 'kiemdem-generation/1'      # cũ: không bind version Drive – chỉ đọc/staging, không chính thức
+GEN_SCHEMA = 'kiemdem-generation/2'         # bind version Drive cho từng file + privacy lúc tạo
 GEN_MARKER = 'GENERATION.json'
-GEN_KEYS = frozenset({'schema', 'generation', 'manifest_digest', 'entries'})
+GEN_KEYS_V1 = frozenset({'schema', 'generation', 'manifest_digest', 'entries'})
+GEN_KEYS = GEN_KEYS_V1 | {'privacy_at_creation'}
+MANIFEST_MAX = 16 << 20
 GEN_ID = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{12}')
 MARKER_MAX = 1 << 20
 MARKER_KEYS = frozenset({'run_id', 'manifest_digest', 'result_digest', 'env_digest'})
@@ -87,8 +92,41 @@ def slot_meta(slot, hk):
     return hk, f'Unit {int(u[1:])}', l, (hk, 0, int(u[1:]), int(l[1:]))
 
 
+def _digest_row(e):
+    row = {k: e.get(k) for k in DIGEST_FIELDS}
+    if VERSION_FIELD in e:                    # chỉ khi có: digest manifest cũ (không version) giữ nguyên, không phá evidence cũ
+        row[VERSION_FIELD] = e[VERSION_FIELD]
+    return row
+
+
+def norm_version(v, what):
+    """version Drive: chuỗi chữ số int64 hoặc int dương (không bool) -> chuỗi chuẩn; thiếu/sai -> ManifestError."""
+    if isinstance(v, bool) or v is None:
+        raise ManifestError(f'{what}: thiếu version Drive hợp lệ ({v!r}) – chạy lại gd.py lấy listing mới (không tự điền)')
+    if isinstance(v, int):
+        v = str(v) if v > 0 else ''
+    if not isinstance(v, str) or not VERSION_RE.fullmatch(v) or int(v) > 2 ** 63 - 1:
+        raise ManifestError(f'{what}: version Drive sai dạng ({v!r})')
+    return v
+
+
+def strict_json(raw, what):
+    """JSON UTF-8, từ chối khoá trùng (không để bản ghi sau âm thầm đè bản ghi trước)."""
+    def pairs(kv):
+        d = {}
+        for k, val in kv:
+            if k in d: raise ManifestError(f'{what}: khoá JSON trùng {k!r}')
+            d[k] = val
+        return d
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=pairs)
+    except (UnicodeDecodeError, ValueError) as x:
+        if isinstance(x, ManifestError): raise
+        raise ManifestError(f'{what}: JSON không hợp lệ ({x})') from None
+
+
 def canonical_digest(entries):
-    rows = sorted(({k: e.get(k) for k in DIGEST_FIELDS} for e in entries), key=lambda e: str(e['slot']))
+    rows = sorted((_digest_row(e) for e in entries), key=lambda e: str(e['slot']))
     blob = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(blob).hexdigest()
 
@@ -138,8 +176,10 @@ def validate(entries, base_dir='.', check_files=True):
         bad = [k for k in FIELDS if k in e and k != 'size' and not isinstance(e[k], str)]
         if 'size' in e and (not isinstance(e['size'], int) or isinstance(e['size'], bool) or e['size'] <= 0): bad.append('size')
         if 'sha256' in e and isinstance(e['sha256'], str) and not re.fullmatch(r'[0-9a-f]{64}', e['sha256']): bad.append('sha256')
+        if VERSION_FIELD in e and not (isinstance(e[VERSION_FIELD], str) and VERSION_RE.fullmatch(e[VERSION_FIELD])): bad.append('version')
         if miss or bad:
             p.append(f'mục {i} ({e.get("name")}): thiếu {miss} / sai kiểu {sorted(set(bad))} (schema; cần sha256, size...)'); continue
+        e.pop('local_anchor', None); e.pop('local_abs', None)    # chỉ do code đặt lúc đọc, không nhận từ file
         good.append(e)
     if len(entries) != 64: p.append(f'manifest có {len(entries)} mục, cần đúng 64 slot')
     slots = [e['slot'] for e in good]
@@ -191,8 +231,14 @@ def validate(entries, base_dir='.', check_files=True):
 
 POSIX = os.name == 'posix'
 PRIVACY = 'posix-owner-only' if POSIX else 'UNKNOWN: không có bằng chứng ACL Windows – HOLD'
-PROV_KEYS = frozenset({'schema', 'generation', 'marker_sha256', 'privacy'})
-LEGACY_PROV = {'schema': 'legacy', 'generation': None, 'marker_sha256': None, 'privacy': None}
+PROV_KEYS = frozenset({'schema', 'generation', 'marker_sha256', 'privacy', 'privacy_at_creation'})
+LEGACY_PROV = {'schema': 'legacy', 'generation': None, 'marker_sha256': None, 'privacy': None, 'privacy_at_creation': None}
+PROV_SCHEMA = {GEN_SCHEMA: 'generation', GEN_SCHEMA_V1: 'generation-v1'}
+_O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0) if POSIX else 0      # FIFO/thiết bị không treo khi open; kiểm loại ngay trên FD
+OPEN_FILE = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | getattr(os, 'O_BINARY', 0)
+OPEN_DIR = os.O_RDONLY | _O_NOFOLLOW | getattr(os, 'O_DIRECTORY', 0)
+DIRFD = POSIX and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
 
 
 def _loc(e, base_dir):
@@ -201,9 +247,9 @@ def _loc(e, base_dir):
 
 def check_private(st, what, kind):
     """kind 'dir'|'file'. POSIX: chủ = UID hiện tại, không bit group/other, file không có hardlink thứ hai.
-    Chỉ KIỂM – không chmod/xoá dữ liệu có sẵn. Windows: không kiểm được (PRIVACY = UNKNOWN)."""
+    Chỉ KIỂM – không chmod/xoá dữ liệu có sẵn. Windows: chỉ kiểm loại; quyền = UNKNOWN (PRIVACY)."""
     if (kind == 'dir' and not stat.S_ISDIR(st.st_mode)) or (kind == 'file' and not stat.S_ISREG(st.st_mode)):
-        raise ManifestError(f'{what}: không phải {"thư mục" if kind == "dir" else "file thường"}')
+        raise ManifestError(f'{what}: không phải {"thư mục" if kind == "dir" else "file thường"} (FIFO/thiết bị/thư mục/symlink bị từ chối)')
     if not POSIX:
         return
     if st.st_uid != os.getuid():
@@ -212,6 +258,13 @@ def check_private(st, what, kind):
         raise ManifestError(f'{what}: mode {oct(stat.S_IMODE(st.st_mode))} mở cho group/other – từ chối (tool không tự chmod)')
     if kind == 'file' and st.st_nlink != 1:
         raise ManifestError(f'{what}: có {st.st_nlink} hardlink (alias) – từ chối')
+
+
+def _open(name, flags, dir_fd, what):
+    try:
+        return os.open(name, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(name, flags)
+    except OSError as x:
+        raise ManifestError(f'{what}: không mở được ({x.strerror}) – thiếu, symlink hoặc sai loại') from None
 
 
 def lstat_private(path, what, kind):
@@ -224,46 +277,111 @@ def lstat_private(path, what, kind):
     return st
 
 
-def read_private(path, what, limit):
-    """Mở file KHÔNG theo symlink (O_NOFOLLOW), fstat trên chính FD đã mở: file thường riêng của UID; đọc ≤ limit+1."""
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+def _read_fd(fd, what, limit):
+    st = os.fstat(fd)                     # loại/chủ/mode/nlink của CHÍNH FD đã mở, trước khi đọc byte nào
+    check_private(st, what, 'file')
+    if st.st_size > limit:
+        raise ManifestError(f'{what}: {st.st_size} byte > giới hạn {limit}')
+    out, n = [], 0
+    while n <= limit:
+        b = os.read(fd, min(1 << 20, limit + 1 - n))
+        if not b: break
+        out.append(b); n += len(b)
+    if n > limit: raise ManifestError(f'{what}: > giới hạn {limit} byte')
+    return b''.join(out)
+
+
+def read_private(path, what, limit, dir_fd=None):
+    """Mở O_NOFOLLOW|O_NONBLOCK (POSIX), kiểm fstat trên FD: file thường riêng của UID, nlink 1, size ≤ limit; đọc có giới hạn."""
+    if not POSIX:
+        lstat_private(path, what, 'file')
+    fd = _open(path, OPEN_FILE, dir_fd, what)
     try:
-        fd = os.open(path, flags)
-    except OSError as x:
-        raise ManifestError(f'{what}: không mở được ({x}) – thiếu hoặc symlink?') from None
-    try:
-        check_private(os.fstat(fd), what, 'file')
-        fh = os.fdopen(fd, 'rb'); fd = None
-        with fh:
-            return fh.read(limit + 1)
+        return _read_fd(fd, what, limit)
     finally:
-        if fd is not None: os.close(fd)
+        os.close(fd)
+
+
+class Anchored:
+    """Neo tại base (thư mục operator chọn: thư mục chứa manifest, hoặc thư mục run) rồi đi TỪNG thành phần bằng
+    openat(O_NOFOLLOW|O_DIRECTORY): không thành phần nào dưới base được là symlink/alias, kể cả khi đổi giữa kiểm và đọc.
+    Không kiểm/không chmod tổ tiên của base (thư mục chung). Windows: lstat từng thành phần (không có dirfd, có TOCTOU)."""
+    def __init__(self, base, parts, what):
+        self.fds, self.stats, self.what = [], [], what
+        self.path = os.path.join(base, *parts)
+        if not DIRFD:
+            p = base
+            self.base_stat = os.stat(base)
+            for name in parts:
+                p = os.path.join(p, name)
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode): raise ManifestError(f'{what}: {p} là symlink – từ chối')
+                self.stats.append(st)
+            return
+        fd = _open(base, OPEN_DIR, None, what)
+        self.fds.append(fd); self.base_stat = os.fstat(fd)
+        try:
+            for name in parts:
+                fd = _open(name, OPEN_DIR, fd, f'{what}: thành phần {name!r}')
+                self.fds.append(fd); self.stats.append(os.fstat(fd))
+        except BaseException:
+            self.close(); raise
+
+    def lstat(self, name):
+        try:
+            if DIRFD: return os.stat(name, dir_fd=self.fds[-1], follow_symlinks=False)
+            return os.lstat(os.path.join(self.path, name))
+        except OSError as x:
+            raise ManifestError(f'{self.what}: {name} không đọc được ({x.strerror})') from None
+
+    def read(self, name, what, limit):
+        if DIRFD: return read_private(name, what, limit, dir_fd=self.fds[-1])
+        return read_private(os.path.join(self.path, name), what, limit)
+
+    def close(self):
+        while self.fds: os.close(self.fds.pop())
+
+
+def _rel_parts(local, what):
+    if not isinstance(local, str) or os.path.isabs(local) or os.path.normpath(local) != local:
+        raise ManifestError(f'{what}: local {local!r} phải là đường dẫn tương đối chuẩn dưới thư mục manifest')
+    parts = local.split(os.sep)
+    if any(p in ('', '.', '..') for p in parts):
+        raise ManifestError(f'{what}: local {local!r} có thành phần ./.. – từ chối')
+    return parts
 
 
 def check_marker(raw, gid, entries):
-    """Nội dung GENERATION.json (bytes) phải đúng schema, đúng gen_id, digest = canonical_digest(entries), đủ 64 mục."""
-    try:
-        marker = json.loads(raw.decode('utf-8')) if len(raw) <= MARKER_MAX else None
-    except ValueError:
-        marker = None
-    if not isinstance(marker, dict) or set(marker) != GEN_KEYS or marker.get('schema') != GEN_SCHEMA:
+    """GENERATION.json (bytes): đúng schema (v2 bind version; v1 cũ), gen_id, digest = canonical_digest(entries), 64 mục.
+    Trả (sha256 marker, schema, privacy_at_creation)."""
+    if len(raw) > MARKER_MAX: raise ManifestError(f'{GEN_MARKER} của generation {gid} quá lớn')
+    marker = strict_json(raw, f'{GEN_MARKER} của generation {gid}')
+    schema = marker.get('schema') if isinstance(marker, dict) else None
+    if schema not in PROV_SCHEMA or set(marker) != (GEN_KEYS if schema == GEN_SCHEMA else GEN_KEYS_V1):
         raise ManifestError(f'{GEN_MARKER} của generation {gid} sai schema')
+    v2 = schema == GEN_SCHEMA
+    if any((VERSION_FIELD in e) != v2 for e in entries):
+        raise ManifestError(f'{GEN_MARKER} generation {gid}: schema {schema} nhưng manifest {"thiếu" if v2 else "có"} version Drive (mixed)')
     if marker['generation'] != gid: raise ManifestError(f'{GEN_MARKER}: generation {marker["generation"]!r} ≠ manifest {gid!r}')
     if marker['manifest_digest'] != canonical_digest(entries):
         raise ManifestError(f'{GEN_MARKER} generation {gid}: digest ≠ manifest (sửa/trộn)')
-    want = sorted((e['id'], e['slot'], e['sha256'], e['size'], e['id'] + '.docx') for e in entries)
+    cols = ('id', 'slot', 'sha256', 'size', 'file') + ((VERSION_FIELD,) if v2 else ())
+    want = sorted(tuple(dict(e, file=e['id'] + '.docx')[c] for c in cols) for e in entries)
     try:
-        got = sorted((m['id'], m['slot'], m['sha256'], m['size'], m['file']) for m in marker['entries'])
+        got = sorted(tuple(m[c] for c in cols) for m in marker['entries'])
+        if any(set(m) != set(cols) for m in marker['entries']): got = None
     except (TypeError, KeyError):
         got = None
     if got != want: raise ManifestError(f'{GEN_MARKER} generation {gid}: danh sách 64 mục ≠ manifest')
-    return hashlib.sha256(raw).hexdigest()
+    pac = marker.get('privacy_at_creation')
+    if v2 and not (isinstance(pac, str) and pac): raise ManifestError(f'{GEN_MARKER} generation {gid}: thiếu privacy_at_creation')
+    return hashlib.sha256(raw).hexdigest(), schema, pac
 
 
 def verify_generation(entries, base_dir):
-    """Hợp đồng generation (dl.py), kiểm KHI ĐỌC: 1 gen_id; mọi file = generations/<gen_id>/<id>.docx thật (không symlink,
-    canonical path, không thoát đường dẫn); POSIX: generations/, thư mục generation, marker, DOCX thuộc UID hiện tại,
-    không quyền group/other, không hardlink; marker đọc qua FD O_NOFOLLOW và khớp digest + 64 mục.
+    """Hợp đồng generation (dl.py), kiểm KHI ĐỌC, neo tại thư mục chứa manifest (Anchored): local tương đối chuẩn
+    <root>/generations/<gen_id>/<id>.docx, không thành phần nào là symlink (g4 alias, generations, gen dir, file);
+    POSIX: generations/, gen dir, marker, DOCX thuộc UID, không quyền group/other, không hardlink; marker đọc qua FD.
     Đây chỉ là NHẤT QUÁN CỤC BỘ, không phải xác thực nguồn gốc (xem xl.py --expect-*).
     Trả (provenance, marker_bytes); legacy -> (LEGACY_PROV, None) và không bao giờ được coi là đã xác minh."""
     marked = [e for e in entries if 'generation' in e]
@@ -280,35 +398,35 @@ def verify_generation(entries, base_dir):
         raise ManifestError(f'manifest trộn nhiều generation {sorted(gids)} (mixed) – từ chối')
     gid = gids.pop()
     if not GEN_ID.fullmatch(gid): raise ManifestError(f'generation id sai dạng: {gid!r}')
-    gdirs = set()
+    prefixes = set()
     for e in entries:
-        loc = os.path.abspath(_loc(e, base_dir))
-        d = os.path.dirname(loc)
-        if os.path.basename(loc) != e['id'] + '.docx' or os.path.basename(d) != gid or os.path.basename(os.path.dirname(d)) != 'generations':
+        parts = _rel_parts(e['local'], e['slot'])
+        if len(parts) < 3 or parts[-1] != e['id'] + '.docx' or parts[-2] != gid or parts[-3] != 'generations':
             raise ManifestError(f'{e["slot"]}: local {e["local"]} không nằm đúng generations/{gid}/{e["id"]}.docx (rebind/thoát đường dẫn)')
-        gdirs.add(d)
-    if len(gdirs) != 1: raise ManifestError(f'generation {gid}: file nằm ở nhiều thư mục {sorted(gdirs)}')
-    gdir = gdirs.pop()
-    gens = os.path.dirname(gdir)
-    lstat_private(gens, 'thư mục generations/', 'dir')
-    lstat_private(gdir, f'generation {gid}', 'dir')
-    real = os.path.realpath(gdir)
-    if real != os.path.join(os.path.realpath(os.path.dirname(gens)), 'generations', gid):
-        raise ManifestError(f'generation {gid}: đường dẫn canonical khác (symlink/rebind tổ tiên) – từ chối')
-    for e in entries:
-        loc = os.path.join(gdir, e['id'] + '.docx')
-        lstat_private(loc, f'{e["slot"]} local', 'file')
-        if os.path.realpath(loc) != os.path.join(real, e['id'] + '.docx'):
-            raise ManifestError(f'{e["slot"]}: local không phải file thường trong generation {gid}')
-    raw = read_private(os.path.join(gdir, GEN_MARKER), f'{GEN_MARKER} của generation {gid}', MARKER_MAX)
-    sha = check_marker(raw, gid, entries)
-    return {'schema': 'generation', 'generation': gid, 'marker_sha256': sha, 'privacy': PRIVACY}, raw
+        prefixes.add(tuple(parts[:-1]))
+    if len(prefixes) != 1: raise ManifestError(f'generation {gid}: file nằm ở nhiều thư mục {sorted(prefixes)}')
+    prefix = list(prefixes.pop())
+    a = Anchored(base_dir, prefix, f'generation {gid}')
+    try:
+        check_private(a.stats[-2], 'thư mục generations/', 'dir')
+        check_private(a.stats[-1], f'generation {gid}', 'dir')
+        for e in entries:
+            st = a.lstat(e['id'] + '.docx')
+            if stat.S_ISLNK(st.st_mode): raise ManifestError(f'{e["slot"]} local: là symlink – từ chối')
+            check_private(st, f'{e["slot"]} local', 'file')
+            e['local_anchor'] = (base_dir, prefix, e['id'] + '.docx')
+        raw = a.read(GEN_MARKER, f'{GEN_MARKER} của generation {gid}', MARKER_MAX)
+    finally:
+        a.close()
+    sha, schema, pac = check_marker(raw, gid, entries)
+    return {'schema': PROV_SCHEMA[schema], 'generation': gid, 'marker_sha256': sha, 'privacy': PRIVACY,
+            'privacy_at_creation': pac}, raw
 
 
 def load_manifest(path, check_files=True, with_provenance=False):
-    """with_provenance=True -> (entries, provenance, marker_bytes|None)."""
-    with open(path, encoding='utf-8') as fh:
-        entries = json.load(fh)
+    """Manifest/con trỏ đọc như file riêng (FD O_NOFOLLOW|O_NONBLOCK, chủ = UID, 0600, nlink 1, ≤16 MiB, JSON không khoá trùng).
+    with_provenance=True -> (entries, provenance, marker_bytes|None)."""
+    entries = strict_json(read_private(str(path), f'manifest {os.path.basename(str(path))}', MANIFEST_MAX), 'manifest')
     base = os.path.dirname(os.path.abspath(path))
     good = validate(entries, base, check_files)
     prov, raw = verify_generation(good, base)
@@ -317,10 +435,15 @@ def load_manifest(path, check_files=True, with_provenance=False):
 
 def snapshot(entry, lim=None, private=False):
     """Đọc bytes MỘT lần (có giới hạn), xác minh size + sha256; phân tích phải dùng đúng bytes này.
-    private=True: mở qua FD O_NOFOLLOW và kiểm file thường riêng của UID (generation, inputs của run)."""
+    private=True: FD O_NOFOLLOW|O_NONBLOCK + kiểm file thường riêng; entry generation đi qua đường neo (Anchored)."""
     lim = lim or kd_zip.limits()
     loc = entry.get('local_abs') or entry['local']
-    if private:
+    if private and entry.get('local_anchor'):
+        base, prefix, name = entry['local_anchor']
+        a = Anchored(base, prefix, f'{entry["slot"]} local')
+        try: data = a.read(name, f'{entry["slot"]} local', lim['docx'])
+        finally: a.close()
+    elif private:
         data = read_private(loc, f'{entry["slot"]} local', lim['docx'])
     else:
         with open(loc, 'rb') as fh:

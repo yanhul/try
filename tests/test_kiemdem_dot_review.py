@@ -486,11 +486,11 @@ def listing():
         fid = f"d{i:03d}"
         fs.append(dict(id=fid, name=slot_name(s), path=f"/1. TIỂU HỌC/LỚP 4/{slot_hk(s)}/{slot_name(s)}",
                        mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                       modifiedTime="2026-09-10T00:00:00Z"))
+                       modifiedTime="2026-09-10T00:00:00Z", version="100"))      # truthful: listing carries Drive version
         blobs[fid] = docx_bytes(heading("Test") + tbl(HEAD, q("1", body=f"cat {i}")))
     # md5Checksum = real md5 of the bytes (dl.py now verifies Drive md5 when Drive provides one)
     # truthful fake Drive metadata: id, mimeType and size of the binary DOCX are bound too (dl.version checks them)
-    meta = {f["id"]: {"id": f["id"], "mimeType": f["mimeType"], "modifiedTime": f["modifiedTime"],
+    meta = {f["id"]: {"id": f["id"], "mimeType": f["mimeType"], "version": f["version"], "modifiedTime": f["modifiedTime"],
                       "md5Checksum": hashlib.md5(blobs[f["id"]]).hexdigest(), "size": str(len(blobs[f["id"]]))} for f in fs}
     return fs, blobs, meta
 

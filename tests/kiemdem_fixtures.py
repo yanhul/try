@@ -102,6 +102,7 @@ def make_corpus(tmp_path, body_for=None):
                             mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
     man = tmp_path / "g4.json"
     man.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
+    os.chmod(man, 0o600)            # truthful: a manifest/pointer is a private file (km.load_manifest refuses group/world)
     return man, entries
 
 

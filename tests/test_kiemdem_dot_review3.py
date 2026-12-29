@@ -115,7 +115,8 @@ def listing(tag="v1"):
                        mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                        modifiedTime="2026-09-10T00:00:01Z" if tag == "v1" else "2026-09-10T00:00:02Z"))
         blobs[fid] = docx_bytes(heading("Test") + tbl(HEAD, q("1", body=f"cat {i} {tag}")))
-        meta[fid] = {"id": fid, "mimeType": fs[-1]["mimeType"], "modifiedTime": fs[-1]["modifiedTime"],   # truthful fake
+        fs[-1]["version"] = "100" if tag == "v1" else "101"                                  # truthful Drive version
+        meta[fid] = {"id": fid, "mimeType": fs[-1]["mimeType"], "version": fs[-1]["version"], "modifiedTime": fs[-1]["modifiedTime"],   # truthful fake
                      "md5Checksum": hashlib.md5(blobs[fid]).hexdigest(), "size": str(len(blobs[fid]))}
     return fs, blobs, meta
 
