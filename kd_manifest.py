@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 
 import kd_zip
@@ -19,8 +20,13 @@ OPTIONAL_FIELDS = ('md5Checksum', 'generation', 'mimeType')      # version metad
 DIGEST_FIELDS = ('id', 'name', 'path', 'slot', 'modifiedTime', 'sha256', 'size') + OPTIONAL_FIELDS
 SCHEMA = 'kiemdem-result/1'
 CODE_FILES = ('kd.py', 'kd_zip.py', 'kd_manifest.py', 'kd_runner.py', 'run.py', 'xl.py')
-ENV_KEYS = frozenset({'schema', 'status', 'run_id', 'created_at', 'manifest_digest', 'code_sha', 'git_revision', 'git_dirty',
-                      'config', 'n_files', 'results'})
+ENV_KEYS = frozenset({'schema', 'status', 'run_id', 'created_at', 'manifest_digest', 'manifest_provenance', 'code_sha',
+                      'git_revision', 'git_dirty', 'config', 'n_files', 'results'})
+GEN_SCHEMA = 'kiemdem-generation/1'
+GEN_MARKER = 'GENERATION.json'
+GEN_KEYS = frozenset({'schema', 'generation', 'manifest_digest', 'entries'})
+GEN_ID = re.compile(r'\d{8}T\d{6}Z-[0-9a-f]{12}')
+MARKER_MAX = 1 << 20
 MARKER_KEYS = frozenset({'run_id', 'manifest_digest', 'result_digest', 'env_digest'})
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -183,10 +189,82 @@ def validate(entries, base_dir='.', check_files=True):
     return good
 
 
-def load_manifest(path, check_files=True):
+def _loc(e, base_dir):
+    return e.get('local_abs') or (e['local'] if os.path.isabs(e['local']) else os.path.join(base_dir, e['local']))
+
+
+def _lstat_regular(path, what):
+    try:
+        st = os.lstat(path)
+    except OSError as x:
+        raise ManifestError(f'{what}: không đọc được ({x})') from None
+    if stat.S_ISLNK(st.st_mode): raise ManifestError(f'{what}: là symlink – từ chối')
+    return st
+
+
+def verify_generation(entries, base_dir):
+    """Hợp đồng generation (dl.py): 1 gen_id, mọi file = generations/<gen_id>/<id>.docx thật (không symlink/thoát
+    đường dẫn), GENERATION.json khớp digest + 64 mục. Manifest không có generation = legacy, KHÔNG được coi là verified.
+    Trả provenance {'schema', 'verified', 'generation'}; sai -> ManifestError."""
+    marked = [e for e in entries if 'generation' in e]
+    if not marked:
+        for e in entries:
+            d = os.path.dirname(os.path.abspath(_loc(e, base_dir)))
+            if os.path.basename(os.path.dirname(d)) == 'generations' or os.path.lexists(os.path.join(d, GEN_MARKER)):
+                raise ManifestError(f'{e["slot"]}: manifest legacy (không generation) trỏ vào thư mục generation – từ chối hạ cấp')
+        return {'schema': 'legacy', 'verified': False, 'generation': None}
+    if len(marked) != len(entries):
+        raise ManifestError('manifest trộn mục có/không generation (mixed) – từ chối')
+    gids = {e['generation'] for e in entries if isinstance(e['generation'], str)}
+    if len(gids) != 1 or any(not isinstance(e['generation'], str) for e in entries):
+        raise ManifestError(f'manifest trộn nhiều generation {sorted(gids)} (mixed) – từ chối')
+    gid = gids.pop()
+    if not GEN_ID.fullmatch(gid): raise ManifestError(f'generation id sai dạng: {gid!r}')
+    gdirs = set()
+    for e in entries:
+        loc = os.path.abspath(_loc(e, base_dir))
+        d = os.path.dirname(loc)
+        if os.path.basename(loc) != e['id'] + '.docx' or os.path.basename(d) != gid or os.path.basename(os.path.dirname(d)) != 'generations':
+            raise ManifestError(f'{e["slot"]}: local {e["local"]} không nằm đúng generations/{gid}/{e["id"]}.docx (rebind/thoát đường dẫn)')
+        gdirs.add(d)
+    if len(gdirs) != 1: raise ManifestError(f'generation {gid}: file nằm ở nhiều thư mục {sorted(gdirs)}')
+    gdir = gdirs.pop()
+    if not stat.S_ISDIR(_lstat_regular(gdir, f'generation {gid}').st_mode): raise ManifestError(f'generation {gid}: không phải thư mục')
+    real = os.path.realpath(gdir)
+    for e in entries:
+        loc = os.path.join(gdir, e['id'] + '.docx')
+        if not stat.S_ISREG(_lstat_regular(loc, f'{e["slot"]} local').st_mode) or os.path.realpath(loc) != os.path.join(real, e['id'] + '.docx'):
+            raise ManifestError(f'{e["slot"]}: local không phải file thường trong generation {gid}')
+    mpath = os.path.join(gdir, GEN_MARKER)
+    if not stat.S_ISREG(_lstat_regular(mpath, f'{GEN_MARKER} của generation {gid}').st_mode):
+        raise ManifestError(f'{GEN_MARKER} của generation {gid} không phải file thường')
+    with open(mpath, 'rb') as fh:
+        raw = fh.read(MARKER_MAX + 1)
+    try:
+        marker = json.loads(raw.decode('utf-8')) if len(raw) <= MARKER_MAX else None
+    except ValueError:
+        marker = None
+    if not isinstance(marker, dict) or set(marker) != GEN_KEYS or marker.get('schema') != GEN_SCHEMA:
+        raise ManifestError(f'{GEN_MARKER} của generation {gid} sai schema')
+    if marker['generation'] != gid: raise ManifestError(f'{GEN_MARKER}: generation {marker["generation"]!r} ≠ manifest {gid!r}')
+    digest = canonical_digest(entries)
+    if marker['manifest_digest'] != digest: raise ManifestError(f'{GEN_MARKER} generation {gid}: digest ≠ manifest (sửa/trộn)')
+    want = sorted((e['id'], e['slot'], e['sha256'], e['size'], e['id'] + '.docx') for e in entries)
+    try:
+        got = sorted((m['id'], m['slot'], m['sha256'], m['size'], m['file']) for m in marker['entries'])
+    except (TypeError, KeyError):
+        got = None
+    if got != want: raise ManifestError(f'{GEN_MARKER} generation {gid}: danh sách 64 mục ≠ manifest')
+    return {'schema': 'generation', 'verified': True, 'generation': gid}
+
+
+def load_manifest(path, check_files=True, with_provenance=False):
     with open(path, encoding='utf-8') as fh:
         entries = json.load(fh)
-    return validate(entries, os.path.dirname(os.path.abspath(path)), check_files)
+    base = os.path.dirname(os.path.abspath(path))
+    good = validate(entries, base, check_files)
+    prov = verify_generation(good, base)
+    return (good, prov) if with_provenance else good
 
 
 def snapshot(entry, lim=None):
@@ -203,7 +281,34 @@ def snapshot(entry, lim=None):
     return data
 
 
+def fsync_dir(d):
+    if os.name != 'posix': return
+    fd = os.open(d, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def private_dir(path, new=False):
+    """Thư mục riêng chủ sở hữu: tạo 0700 ngay khi mkdir (không phụ thuộc umask). Thư mục đã có thì KHÔNG chmod
+    (có thể là thư mục chung): chỉ nhận nếu là thư mục thật của chính UID này và không mở cho group/other.
+    Windows: không có bit POSIX – chỉ tạo thư mục, quyền theo ACL hồ sơ người dùng (giới hạn ghi trong báo cáo)."""
+    try:
+        os.mkdir(path, 0o700)
+        if os.name == 'posix': os.chmod(path, 0o700)      # umask lạ (vd 0o700) không làm hỏng; chạy trước mọi lần ghi
+        return path
+    except FileExistsError:
+        if new: raise
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ManifestError(f'{path}: không phải thư mục thật (symlink?) – từ chối')
+    if os.name == 'posix' and (st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077):
+        raise ManifestError(f'{path}: thư mục riêng phải thuộc UID hiện tại và mode 0700 (đang {oct(stat.S_IMODE(st.st_mode))}); '
+                            f'chủ sở hữu tự kiểm rồi chmod 700 – tool không tự chmod thư mục có sẵn')
+    return path
+
+
 def atomic_write_bytes(path, data):
+    """mkstemp (0600, owner-only) cùng thư mục -> fsync file -> os.replace -> fsync thư mục."""
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.', suffix='.tmp', dir=d)
     try:
@@ -214,6 +319,7 @@ def atomic_write_bytes(path, data):
         try: os.unlink(tmp)
         except OSError: pass
         raise
+    fsync_dir(d)
 
 
 def atomic_write_json(path, obj):

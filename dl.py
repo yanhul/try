@@ -3,14 +3,22 @@
 Usage: python dl.py [--files files.json] [--out-dir g4] [--manifest g4.json]
 
 Mo hinh (crash/ENOSPC/2 build dong thoi deu an toan):
-  g4/generations/.tmp-<uuid>/       staging rieng cua build nay
-  g4/generations/<gen_id>/          generation HOAN CHINH: 64 file (read-only) + GENERATION.json; khong bao gio ghi de
-  g4.json                           CON TRO duy nhat: os.replace atomic, fsync file + thu muc, ghi SAU CUNG
+  g4/generations/ (0700)            goc rieng; da co thi phai 0700 cua chinh UID (tool khong tu chmod thu muc co san)
+  g4/generations/.tmp-<uuid>/ 0700  staging rieng cua build nay (0700 ngay khi tao)
+  g4/generations/<gen_id>/ 0700     generation HOAN CHINH: 64 file 0400 + GENERATION.json 0400; khong bao gio ghi de
+                                    GENERATION.json = {schema, generation, manifest_digest(entries CUOI), entries}
+  g4.json (0600)                    CON TRO duy nhat: os.replace atomic, fsync file + thu muc, ghi SAU CUNG,
+                                    chi sau khi km.verify_generation qua tren generation vua tao
+Han tai (KD_DOWNLOAD_TIMEOUT, giay, huu han > 0): ap cho TOAN BO giao dich mot slot (metadata truoc, cache/tai,
+metadata sau) chay trong TIEN TRINH CON; tien trinh cha giam sat, het han -> terminate/kill + reap, khong publish.
+Tien trinh con chi gui ket qua nho (<4 KiB) qua pipe; bytes ghi vao staging, cha doc co gioi han va kiem lai.
+POSIX: fork (fake Drive/closure trong test van dung duoc). Noi khong co fork (Windows): spawn, drive/fetch phai
+pickle duoc (main() dung _GdDrive, tu import gd trong tien trinh con; credential khong qua CLI/log).
 Manifest cu luon tro toi 64 bytes cu dung hash; manifest moi chi xuat hien khi generation moi day du.
 Generation cu KHONG tu xoa (GC = hanh dong cua chu so huu; khong xoa generation dang duoc tro toi).
 Kiem tra phien ban Drive (modifiedTime + md5Checksum neu Drive co) truoc va sau moi file.
 """
-import argparse, datetime, hashlib, io, json, os, re, shutil, stat, sys, time, uuid
+import argparse, datetime, hashlib, io, json, multiprocessing, os, re, shutil, stat, sys, time, uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kd_zip, kd_manifest as km, kd_runner
 
@@ -90,64 +98,181 @@ def _cached(prev, f, md5, cap, mdir):
     return None
 
 
-def _fsync_dir(d):
-    if os.name != 'posix': return
-    fd = os.open(d, os.O_RDONLY)
-    try: os.fsync(fd)
-    finally: os.close(fd)
+_fsync_dir = km.fsync_dir
+MSG_MAX = 3500                   # thong diep con -> cha nho hon PIPE_BUF: mot lan ghi, khong bi chan giua chung
+ERRORS = {'ManifestError': km.ManifestError, 'DocxError': kd_zip.DocxError, 'RunnerError': kd_runner.RunnerError,
+          'OSError': OSError, 'TimeoutError': TimeoutError, 'ValueError': ValueError}
 
 
-def build(drive, fs, out_dir='g4', manifest='g4.json', fetch=fetch_bytes):
+class _GdDrive:
+    """Drive client luoi: chi import gd (doc service account) ben trong tien trinh con tai."""
+    def files(self):
+        import gd
+        return gd.S.files()
+
+
+def _txn(drive, f, prev, cap, mdir, fetch):
+    """Mot giao dich slot (chay trong tien trinh con): metadata truoc -> cache/tai -> kiem md5 -> metadata sau."""
+    before = version(drive, f)
+    if before[0] != f['modifiedTime']:
+        raise km.ManifestError(f'{f["name"]}: Drive modifiedTime {before[0]} ≠ danh sách {f["modifiedTime"]} – chạy lại gd.py')
+    data, source = _cached(prev, f, before[1], cap, mdir), 'cache'
+    if data is None:
+        data, source = fetch(drive, f, cap), 'fetch'
+    data = bytes(data)
+    if len(data) > cap:
+        raise kd_zip.DocxError(f'{f["name"]}: > giới hạn docx {cap}')
+    if before[1] and hashlib.md5(data, usedforsecurity=False).hexdigest() != before[1]:
+        raise km.ManifestError(f'{f["name"]}: md5 bytes tải về ≠ md5Checksum của Drive')
+    if version(drive, f) != before:
+        raise km.ManifestError(f'{f["name"]}: file trên Drive đổi trong lúc tải – dừng, không publish')
+    return before[1], source, data
+
+
+def _send(conn, obj):
+    b = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+    if len(b) > MSG_MAX:
+        b = json.dumps({'ok': False, 'type': 'RunnerError', 'msg': 'thông điệp tiến trình tải quá dài'}).encode('utf-8')
+    conn.send_bytes(b)
+
+
+def _worker(conn, drive, fetch, prev, cap, mdir, tmp):
+    """Tien trinh con: nhan tung slot, ghi bytes vao staging (0600, O_EXCL), tra metadata nho."""
+    while True:
+        try:
+            msg = json.loads(conn.recv_bytes(MSG_MAX).decode('utf-8'))
+        except (EOFError, OSError):
+            return
+        if msg.get('op') != 'slot':
+            return
+        f = msg['file']
+        try:
+            md5, source, data = _txn(drive, f, prev, cap, mdir, fetch)
+            fd = os.open(os.path.join(tmp, '.part-' + f['id']), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(data); fh.flush(); os.fsync(fh.fileno())
+            _send(conn, {'ok': True, 'id': f['id'], 'md5': md5, 'source': source, 'size': len(data),
+                         'sha256': hashlib.sha256(data).hexdigest()})
+        except BaseException as x:                       # moi loi -> bao ve cha, cha quyet dinh dung
+            kind = next((k for k, c in ERRORS.items() if type(x) is c), None) or ('OSError' if isinstance(x, OSError) else None)
+            _send(conn, {'ok': False, 'type': kind or 'RunnerError', 'msg': (str(x) if kind else f'{type(x).__name__}: {x}')[:1500]})
+
+
+def _context():
+    methods = multiprocessing.get_all_start_methods()
+    return multiprocessing.get_context('fork' if 'fork' in methods else 'spawn')
+
+
+class _Supervisor:
+    """Cha giam sat mot tien trinh con tai; moi slot co han wall-clock rieng; het han -> kill + reap."""
+    def __init__(self, drive, fetch, prev, cap, mdir, tmp):
+        ctx = _context()
+        self.conn, child = ctx.Pipe()
+        self.proc = ctx.Process(target=_worker, args=(child, drive, fetch, prev, cap, mdir, tmp), daemon=True)
+        self.proc.start()
+        child.close()
+
+    def slot(self, f, timeout):
+        end = time.monotonic() + timeout
+        try:
+            self.conn.send_bytes(json.dumps({'op': 'slot', 'file': f}, ensure_ascii=False).encode('utf-8'))
+            ready = self.conn.poll(max(0.0, end - time.monotonic()))
+            msg = json.loads(self.conn.recv_bytes(MSG_MAX).decode('utf-8')) if ready else None
+        except (EOFError, OSError, ValueError) as x:
+            self.close()
+            raise kd_runner.RunnerError(f'{f["name"]}: tiến trình tải dừng bất thường ({type(x).__name__}) – không publish') from None
+        if msg is None or time.monotonic() > end:
+            self.close()
+            raise kd_runner.RunnerError(f'{f["name"]}: giao dịch tải (metadata + tải + metadata) vượt hạn KD_DOWNLOAD_TIMEOUT='
+                                        f'{timeout}s – đã dừng tiến trình con, không publish')
+        if not msg.get('ok'):
+            raise ERRORS.get(msg.get('type'), kd_runner.RunnerError)(msg.get('msg', 'lỗi tải'))
+        if msg.get('id') != f['id']:
+            self.close()
+            raise kd_runner.RunnerError(f'{f["name"]}: tiến trình tải trả kết quả sai slot')
+        return msg
+
+    def close(self):
+        p = self.proc
+        if p.is_alive():
+            try: self.conn.send_bytes(b'{"op":"stop"}')
+            except OSError: pass
+            p.join(0.5)
+        if p.is_alive():
+            p.terminate(); p.join(2)
+        if p.is_alive():
+            p.kill(); p.join()
+        else:
+            p.join()
+        self.conn.close()
+
+
+def _write_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+    with os.fdopen(fd, 'wb') as fh:
+        fh.write(data); fh.flush(); os.fsync(fh.fileno())
+
+
+def build(drive, fs, out_dir='g4', manifest='g4.json', fetch=fetch_bytes, report=None):
+    """report (tuy chon): list nhan (drive_id, 'cache'|'fetch') cho tung slot, ghi o tien trinh cha."""
     lim = kd_zip.limits()
+    timeout = kd_runner.resource_limits()['download_timeout']        # huu han > 0, kiem truoc khi lam gi
     keep, skip = plan(fs)
     print('keep', len(keep), 'skip', len(skip))
-    gens = os.path.join(out_dir, 'generations')
-    os.makedirs(gens, exist_ok=True)
+    for f in keep:
+        if not isinstance(f.get('id'), str) or not SAFE_ID.fullmatch(f['id']):
+            raise km.ManifestError(f'Drive id không hợp lệ (chống path traversal): {f.get("id")!r}')
+    if not os.path.isdir(out_dir):                     # thu muc moi cua tool: 0700; thu muc co san: giu nguyen
+        os.makedirs(os.path.dirname(os.path.abspath(out_dir)), exist_ok=True)
+        km.private_dir(out_dir)
+    gens = km.private_dir(os.path.join(out_dir, 'generations'))
     mdir = os.path.dirname(os.path.abspath(manifest))
     prev = _current(manifest)
-    tmp = os.path.join(gens, '.tmp-' + uuid.uuid4().hex)
-    os.makedirs(tmp)
+    gen_id = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:12]
+    tmp = km.private_dir(os.path.join(gens, '.tmp-' + uuid.uuid4().hex), new=True)
+    sup = None
     try:
+        sup = _Supervisor(drive, fetch, prev, lim['docx'], mdir, tmp)
         entries = []
         for f in keep:
-            if not isinstance(f.get('id'), str) or not SAFE_ID.fullmatch(f['id']):
-                raise km.ManifestError(f'Drive id không hợp lệ (chống path traversal): {f.get("id")!r}')
-            before = version(drive, f)
-            if before[0] != f['modifiedTime']:
-                raise km.ManifestError(f'{f["name"]}: Drive modifiedTime {before[0]} ≠ danh sách {f["modifiedTime"]} – chạy lại gd.py')
-            data = _cached(prev, f, before[1], lim['docx'], mdir)
-            if data is None:
-                data = fetch(drive, f, lim['docx'])
-            if len(data) > lim['docx']:
-                raise kd_zip.DocxError(f'{f["name"]}: > giới hạn docx {lim["docx"]}')
-            if before[1] and hashlib.md5(data, usedforsecurity=False).hexdigest() != before[1]:
+            msg = sup.slot(f, timeout)
+            part = os.path.join(tmp, '.part-' + f['id'])
+            with open(part, 'rb') as fh:
+                data = fh.read(lim['docx'] + 1)
+            os.unlink(part)
+            if len(data) > lim['docx'] or len(data) != msg['size'] or hashlib.sha256(data).hexdigest() != msg['sha256']:
+                raise kd_zip.DocxError(f'{f["name"]}: bytes staging ≠ kết quả tiến trình tải (size/sha256)')
+            if msg['md5'] and hashlib.md5(data, usedforsecurity=False).hexdigest() != msg['md5']:
                 raise km.ManifestError(f'{f["name"]}: md5 bytes tải về ≠ md5Checksum của Drive')
             kd_zip.read_docx(data, limits=lim)              # kiem toan bo archive 1 lan (CRC, gioi han)
-            if version(drive, f) != before:
-                raise km.ManifestError(f'{f["name"]}: file trên Drive đổi trong lúc tải – dừng, không publish')
-            with open(os.path.join(tmp, f['id'] + '.docx'), 'wb') as fh:
-                fh.write(data); fh.flush(); os.fsync(fh.fileno())
+            _write_private(os.path.join(tmp, f['id'] + '.docx'), data)
             entries.append(dict(id=f['id'], name=f['name'], path=f['path'], mimeType=f['mimeType'], modifiedTime=f['modifiedTime'],
-                                md5Checksum=before[1], slot=km.slot_from_name(f['name']), sha256=hashlib.sha256(data).hexdigest(),
+                                md5Checksum=msg['md5'], slot=km.slot_from_name(f['name']), sha256=hashlib.sha256(data).hexdigest(),
                                 size=len(data)))
+            if report is not None: report.append((f['id'], msg['source']))
+        sup.close(); sup = None
         km.validate([dict(e, local=os.path.join(tmp, e['id'] + '.docx')) for e in entries], check_files=True)
-        gen_id = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:12]
-        with open(os.path.join(tmp, 'GENERATION.json'), 'w', encoding='utf-8') as fh:
-            json.dump({'generation': gen_id, 'manifest_digest': km.canonical_digest(entries), 'entries': entries}, fh, ensure_ascii=False)
-            fh.flush(); os.fsync(fh.fileno())
-        for name in os.listdir(tmp):
-            os.chmod(os.path.join(tmp, name), stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        _fsync_dir(tmp)
         gen_dir = os.path.join(gens, gen_id)
-        os.rename(tmp, gen_dir)                              # generation hoan chinh xuat hien nguyen khoi
-        _fsync_dir(gens)
-        for e in entries:
+        for e in entries:                                   # metadata CUOI truoc khi tinh digest marker
             e['generation'] = gen_id
             e['local'] = os.path.relpath(os.path.abspath(os.path.join(gen_dir, e['id'] + '.docx')), mdir)
-        km.atomic_write_json(manifest, entries)              # con tro: ghi cuoi cung, atomic
+        marker = {'schema': km.GEN_SCHEMA, 'generation': gen_id, 'manifest_digest': km.canonical_digest(entries),
+                  'entries': [{'id': e['id'], 'slot': e['slot'], 'sha256': e['sha256'], 'size': e['size'], 'file': e['id'] + '.docx'}
+                              for e in entries]}
+        _write_private(os.path.join(tmp, km.GEN_MARKER), json.dumps(marker, ensure_ascii=False).encode('utf-8'))
+        for name in os.listdir(tmp):
+            os.chmod(os.path.join(tmp, name), stat.S_IRUSR)
+        _fsync_dir(tmp)
+        os.rename(tmp, gen_dir)                              # generation hoan chinh xuat hien nguyen khoi
+        _fsync_dir(gens)
+        km.validate([dict(e) for e in entries], mdir, check_files=True)
+        km.verify_generation(entries, mdir)                  # kiem hop dong generation TRUOC khi tro con tro
+        km.atomic_write_json(manifest, entries)              # con tro: ghi cuoi cung, atomic, 0600
         _fsync_dir(mdir)
         return entries
     finally:
+        if sup is not None:
+            sup.close()
         if os.path.isdir(tmp):
             for name in os.listdir(tmp):
                 try: os.chmod(os.path.join(tmp, name), stat.S_IWUSR | stat.S_IRUSR)
@@ -161,10 +286,9 @@ def main(argv=None):
     ap.add_argument('--out-dir', default='g4')
     ap.add_argument('--manifest', default='g4.json')
     a = ap.parse_args(argv)
-    from gd import S
     with open(a.files, encoding='utf-8') as fh: fs = json.load(fh)
     try:
-        entries = build(S, fs, a.out_dir, a.manifest)
+        entries = build(_GdDrive(), fs, a.out_dir, a.manifest)
     except (km.ManifestError, kd_zip.DocxError, kd_runner.RunnerError, OSError) as x:
         print('DỪNG – ' + str(x), file=sys.stderr); return 2
     print(len(entries), 'file ->', a.manifest, 'generation', entries[0]['generation'])

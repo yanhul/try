@@ -1,9 +1,11 @@
 """Kiem dem: phan tich 64 DOCX trong manifest thanh MOT run bat bien.
 
-Usage: python run.py [--manifest g4.json] [--runs-dir runs]
-runs/<run_id>/
+Usage: python run.py [--manifest g4.json] [--runs-dir runs] [--require-generation]
+runs/ (0700) /<run_id>/ (0700)
   manifest.json   ban sao manifest da xac minh (id, version, sha256, size, generation)
-  inputs/<id>.docx  dung bytes da phan tich (hardlink tu generation neu duoc, co kiem sha256)
+  inputs/<sha256>.docx  BAN SAO DOC LAP (0600, ghi atomic + fsync) cua dung bytes da kiem sha256 va da phan tich;
+                  khong hardlink/reflink nen sua file nguon sau run khong doi snapshot
+  result.json     ... manifest_provenance: generation da xac minh marker, hoac legacy CHUA xac minh
   result.json     envelope: schema, run_id, manifest/code/git/config, 64 ket qua
   COMPLETE.json   ghi CUOI CUNG: run_id + manifest/result/env digest
 That bai -> FAILED.json, khong co result/COMPLETE; cac run cu khong bi dong vao.
@@ -69,27 +71,33 @@ def order(entries):
 
 
 def pin_input(e, data, inputs):
-    dst = os.path.join(inputs, input_name(e))
-    try:
-        os.link(e['local_abs'], dst)                     # khong nhan doi dung luong khi cung filesystem
-        with open(dst, 'rb') as fh: ok = hashlib.sha256(fh.read(len(data) + 1)).hexdigest() == e['sha256']
-        if not ok: os.unlink(dst)
-    except OSError:
-        ok = False
-    if not ok:
-        km.atomic_write_bytes(dst, data)
+    """Ghi ĐÚNG bytes đã qua km.snapshot (size + sha256) thành bản sao độc lập: mkstemp 0600 -> fsync -> replace ->
+    fsync thư mục. Không hardlink/reflink và không đọc lại file nguồn (nguồn đổi sau khi đọc không ảnh hưởng)."""
+    if hashlib.sha256(data).hexdigest() != e['sha256'] or len(data) != e['size']:
+        raise km.ManifestError(f"{e['slot']}: bytes cần ghim ≠ sha256/size manifest")
+    km.atomic_write_bytes(os.path.join(inputs, input_name(e)), bytes(data))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--manifest', default='g4.json')
     ap.add_argument('--runs-dir', default='runs')
+    ap.add_argument('--require-generation', action='store_true',
+                    help='từ chối manifest legacy (không có generation đã xác minh) – dùng cho run chính thức')
     a = ap.parse_args(argv)
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
     run_dir = os.path.join(a.runs_dir, run_id)
-    os.makedirs(os.path.join(run_dir, 'inputs'))         # thu muc rieng theo run_id (exist_ok=False)
     try:
-        entries = km.load_manifest(a.manifest)
+        km.private_dir(a.runs_dir)                       # 0700 ngay khi tao; da co -> phai la 0700 cua chinh UID
+        km.private_dir(run_dir, new=True)                # thu muc rieng theo run_id (khong dung lai)
+        km.private_dir(os.path.join(run_dir, 'inputs'), new=True)
+    except (OSError, km.ManifestError) as x:
+        print(f'DỪNG – không tạo được thư mục run riêng: {x}', file=sys.stderr)
+        return 2
+    try:
+        entries, prov = km.load_manifest(a.manifest, with_provenance=True)
+        if a.require_generation and not prov['verified']:
+            raise km.ManifestError('manifest legacy không có generation đã xác minh (--require-generation)')
         km.atomic_write_json(os.path.join(run_dir, 'manifest.json'), manifest_copy(entries))
         res, errs = [], []
         for e in order(entries):
@@ -104,7 +112,7 @@ def main(argv=None):
         git_rev, git_dirty = km.git_provenance()
         env = {'schema': km.SCHEMA, 'status': 'complete', 'run_id': run_id,
                'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               'manifest_digest': km.canonical_digest(entries), 'code_sha': km.code_sha(),
+               'manifest_digest': km.canonical_digest(entries), 'manifest_provenance': prov, 'code_sha': km.code_sha(),
                'git_revision': git_rev, 'git_dirty': git_dirty, 'config': config(), 'n_files': len(res), 'results': res}
         km.atomic_write_json(os.path.join(run_dir, 'result.json'), env)
         km.atomic_write_json(os.path.join(run_dir, 'COMPLETE.json'),

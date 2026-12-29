@@ -241,12 +241,12 @@ def listing(version="v1"):
     return fs, blobs, meta
 
 
-def build(tmp_path, fs, blobs, drive, hook=None):
+def build(tmp_path, fs, blobs, drive, hook=None, report=None):
     def fetch(d, f, cap):
         if hook:
             hook(f)
         return blobs[f["id"]]
-    return dl.build(drive, fs, out_dir=str(tmp_path / "g4"), manifest=str(tmp_path / "g4.json"), fetch=fetch)
+    return dl.build(drive, fs, out_dir=str(tmp_path / "g4"), manifest=str(tmp_path / "g4.json"), fetch=fetch, report=report)
 
 
 def manifest_is_consistent(tmp_path):
@@ -340,8 +340,9 @@ def test_cache_with_wrong_bytes_is_not_reused(tmp_path):
     loc = Path(km.load_manifest(tmp_path / "g4.json")[0]["local_abs"])
     os.chmod(loc, 0o600)
     loc.write_bytes(b"tampered cache")
-    calls = []
-    build(tmp_path, fs, blobs, FakeDrive(meta), hook=lambda f: calls.append(f["id"]))
+    report = []                              # fetch runs in dl's download worker: fetched ids come from report
+    build(tmp_path, fs, blobs, FakeDrive(meta), report=report)
+    calls = [i for i, src in report if src == "fetch"]
     assert entries[0]["id"] in calls
     manifest_is_consistent(tmp_path)
 

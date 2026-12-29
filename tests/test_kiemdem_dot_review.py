@@ -494,15 +494,16 @@ def listing():
 
 
 def build(tmp_path, fs, blobs, drive, hook=None):
-    calls = []
+    # fetch now runs inside dl's supervised download worker process, so a closure list in this process would stay
+    # empty: the fetched ids come from dl.build(report=...), recorded by the parent ('fetch' vs 'cache').
+    report = []
 
     def fetch(d, f, cap):
-        calls.append(f["id"])
         if hook:
             hook(d, f)
         return blobs[f["id"]]
-    entries = dl.build(drive, fs, out_dir=str(tmp_path / "g4"), manifest=str(tmp_path / "g4.json"), fetch=fetch)
-    return entries, calls
+    entries = dl.build(drive, fs, out_dir=str(tmp_path / "g4"), manifest=str(tmp_path / "g4.json"), fetch=fetch, report=report)
+    return entries, [i for i, src in report if src == "fetch"]
 
 
 def test_dl_builds_manifest_that_run_accepts(tmp_path):

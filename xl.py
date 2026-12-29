@@ -55,6 +55,12 @@ if set(env)!=km.ENV_KEYS: stop(f'result.json sai schema (thừa {sorted(set(env)
 if (marker['manifest_digest'],marker['result_digest'],marker['env_digest'])!=(env['manifest_digest'],km.result_digest(env),km.env_digest(env)):
     stop('COMPLETE.json không khớp digest manifest/result/env (bị sửa sau khi hoàn tất?)')
 if env['n_files']!=64: stop(f'n_files = {env["n_files"]!r}, cần 64')
+_prov=env['manifest_provenance']
+_gens={e.get('generation') for e in man}
+if _prov not in ({'schema':'legacy','verified':False,'generation':None},{'schema':'generation','verified':True,'generation':next(iter(_gens))}) \
+   or (_prov['schema']=='legacy')!=(_gens=={None}) or len(_gens)!=1:
+    stop(f'manifest_provenance sai/không khớp manifest của run: {_prov!r}')
+PROV=('generation '+_prov['generation']+' (marker đã xác minh lúc chạy)') if _prov['verified'] else 'LEGACY – CHƯA xác minh generation (không dùng làm kết quả chính thức)'
 if env['code_sha']!=km.code_sha(): stop('code_sha của run ≠ mã nguồn hiện tại (tính lại, không tin khai báo)')
 if (env['git_revision'],env['git_dirty'])!=km.git_provenance(): stop('git revision/dirty của run ≠ git hiện tại')
 if env['config']!=json.loads(json.dumps(producer.config())): stop('config/phiên bản công cụ của run ≠ cấu hình hiện tại')
@@ -125,7 +131,7 @@ must(sum(agg[k]['tong'] for k in agg if k[0]=='lesson')==c['tong'],'tong theo le
 must(len({q['qid'] for r in res for q in r['questions']})==sum(len(r['questions']) for r in res),'ID cau trung')
 print(dict(zip(HEAD,vals(c),strict=True)))
 run=wb.create_sheet('Run',0)
-for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
+for k,v in [('run_id',env['run_id']),('manifest_digest',env['manifest_digest']),('result_digest',marker['result_digest']),('env_digest',marker['env_digest']),('code_sha',env['code_sha']),('git_revision',env['git_revision']),('git_dirty',str(env['git_dirty'])),('manifest_provenance',PROV),('cutoff',env['config']['cutoff']),('config',json.dumps(env['config'],ensure_ascii=False,sort_keys=True)),('created_at',env['created_at'])]:
     run.append([k,v])
 run['A1'].value,run['B1'].value='run_id',env['run_id']
 fd,tmp=tempfile.mkstemp(prefix='.xl.',suffix='.xlsx',dir=os.path.dirname(os.path.abspath(OUT)))

@@ -1,13 +1,15 @@
 """Isolated analysis of one DOCX snapshot: child process with wall-clock timeout and (POSIX) memory cap.
 
-Config (positive numbers only; empty/unset -> PROVISIONAL default, 0/negative/garbage -> refused):
+Config (finite positive numbers only; NaN/inf refused; empty/unset -> PROVISIONAL default, 0/negative/garbage -> refused):
   KD_ANALYZE_TIMEOUT     seconds per document analysis   (provisional default 300)
   KD_ANALYZE_MAX_MEMORY  bytes of address space per child (provisional default 2 GiB, POSIX RLIMIT_AS only;
                          on Windows the cap cannot be enforced and is reported as None)
-  KD_DOWNLOAD_TIMEOUT    seconds per file download        (provisional default 600)
+  KD_DOWNLOAD_TIMEOUT    seconds per slot download transaction (metadata + fetch + metadata), hard wall-clock:
+                         the worker process is killed at the deadline (provisional default 600)
 Defaults are conservative staging values, to be confirmed by the owner from the real 64-DOCX timings.
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -34,8 +36,8 @@ def resource_limits(env=None):
             val = float(raw) if 'timeout' in key else int(raw)
         except ValueError:
             raise RunnerError(f'{var}={raw!r}: phải là số dương') from None
-        if not val > 0:
-            raise RunnerError(f'{var}={raw!r}: phải là số dương')
+        if not (math.isfinite(val) and val > 0):
+            raise RunnerError(f'{var}={raw!r}: phải là số hữu hạn > 0 (từ chối NaN/inf/0/âm)')
         out[key] = val
     return out
 
@@ -51,6 +53,8 @@ def analyze_isolated(data, timeout=None, memory='default', _cmd=None):
     """Analyse snapshot bytes in a fresh interpreter (-I). Any timeout/crash/memory error fails closed."""
     lim = resource_limits()
     timeout = lim['analyze_timeout'] if timeout is None else timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (math.isfinite(timeout) and timeout > 0):
+        raise RunnerError(f'timeout phân tích {timeout!r}: phải là số hữu hạn > 0')
     memory = lim['analyze_memory'] if memory == 'default' else memory
     cmd = _cmd or [sys.executable, '-I', '-c', WORKER, HERE]
     pre = _limit_memory(memory) if (memory and os.name == 'posix') else None
